@@ -1,0 +1,1407 @@
+// Cinedor API (Cloudflare Worker, one file).
+// Every Cinedor server in one place, for any app or website that is allowed to use it,
+// with a control panel at /admin (keys, time limits, live requests, server switches).
+//
+// Cloudflare setup (once):
+//   ADMIN_PASSWORD  Secret: the control panel password.
+//   DB              D1 database binding: keys, settings and the request log live there.
+// Everything else is set in the control panel.
+//
+// Routes (all GET, JSON). With "Key required" on, send the key in the "X-Api-Key" header.
+//   /health
+//   /token                                   -> { token, expires }  (when "Token for videos" is on,
+//                                               /detail and /play need it in the "X-Token" header)
+//   /home                                    -> { sections: [{ id, title, items }] }
+//   /list?cat=new|movies|series|anime|bangla|korean|hindi|south|hollywood|adult&page=N
+//   /search?q=TEXT
+//   /detail?src=s1|s2|s3|s4|rt&id=ID         (id = the item's "path")
+//   /play?id=S2PATH[&season=N&ep=N]          -> Cinedor 2 video files, every quality
+//   /tv                                      -> live TV channels
+//   /rating?name=NAME[&year=YYYY&kind=movie|series]
+//   /sports                     live + upcoming games (the app asks MovieBox itself)
+//   /raw/s2|s3|s4|rt/<path>                  -> that server's own answer, unchanged (for the app's code)
+//
+// What each server gives in /detail ("play" and "download"):
+//   s2 (Cinedor 2)  : MP4/HLS files, play and download.
+//   s3 (Cinedor 3)  : direct "1 Click" files, download.
+//   rt (embed)      : web players for an in-app web view, per episode.
+//   s4 (Cinedor 4)  : { type:"app", provider:"movienestbd" } - the app opens it with its own code.
+//   s1 (MovieBox)   : { type:"app", provider:"moviebox" }   - the app asks MovieBox itself.
+//   Titles from s1/s4 also get "twins": the same title on s2 / rt, which this API can play.
+//
+// Items everywhere: { src, id, path, title, name, year, poster, kind, lang, dub, adult?, rating? }
+
+const DEFAULTS = {
+  S2_URL: "https://cinedor-server2.khanbhai19u.workers.dev",
+  S4_URL: "https://serverofficial3.cinedor.workers.dev",
+  TV_BASE: "https://cinedor.netlify.app/tv/",
+};
+const RT_BASE = "https://rtally.site";
+const MB_HOSTS = ["https://h5-api.aoneroom.com", "https://moviebox01.com"];
+const BD_HOSTS = ["https://bdhdmusic23.hair", "https://bdhdmusic23.casa"];
+const AL_URL = "https://graphql.anilist.co";
+const TV_FALLBACK = [["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"], ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"]];
+const VERSION = "2.0.0";
+const HOSTS_OF = { s1: ["aoneroom", "moviebox"], s2: ["cinedor-server2"], s3: ["bdhdmusic"], s4: ["serverofficial3"], rt: ["rtally"], tv: ["netlify", "iptv-org"], al: ["anilist"] };
+const SERVERS = [["s1", "Cinedor 1 (MovieBox)"], ["s2", "Cinedor 2"], ["s3", "Cinedor 3"], ["s4", "Cinedor 4 (MovieNestBD)"], ["rt", "Embed server"], ["tv", "Live TV"]];
+
+let E = {}; // settings of the current request
+let DB = null; // D1 database (binding "DB")
+let SET = {}; // control panel settings
+const enc = encodeURIComponent;
+const off = (s) => SET["off_" + s] === "1";
+
+// ====================================================================================
+// Entry
+// ====================================================================================
+export default {
+  async fetch(request, env, ctx) {
+    E = { ...DEFAULTS, ...pick(env) };
+    DB = env && env.DB && typeof env.DB.prepare === "function" ? env.DB : null;
+    const url = new URL(request.url);
+    const route = url.pathname.replace(/\/+$/, "") || "/";
+    if (route === "/admin" || route.startsWith("/admin/")) return admin(request, url, route);
+    // Browsers ask for these by themselves: answer quietly, no key needed, not logged.
+    if (route === "/favicon.ico" || route === "/robots.txt") {
+      return new Response(route === "/robots.txt" ? "User-agent: *\nDisallow: /\n" : null, {
+        status: route === "/robots.txt" ? 200 : 204,
+        headers: { "Content-Type": "text/plain", "Cache-Control": "public, max-age=86400" },
+      });
+    }
+
+    const t0 = Date.now();
+    await loadSettings();
+    const r = await serve(request, url, route, ctx);
+    if (DB && route !== "/health" && route !== "/" && request.method === "GET") {
+      ctx.waitUntil(logRequest(r.who, route, url, r.res.status, Date.now() - t0, request).catch(() => {}));
+    }
+    return r.res;
+  },
+};
+
+async function serve(request, url, route, ctx) {
+  const origin = request.headers.get("Origin") || "";
+  const out = (res, who) => ({ res, who: who || { id: "-" } });
+  const cors0 = corsHeaders(origin, null);
+
+  if (request.method === "OPTIONS") return out(new Response(null, { status: 204, headers: cors0 }));
+  if (request.method !== "GET") return out(json({ ok: false, error: "Only GET" }, 405, cors0));
+  if (route === "/health" || route === "/") return out(json({ ok: true, name: "Cinedor API", version: VERSION }, 200, cors0));
+  if (SET.api_off === "1") return out(json({ ok: false, error: "The API is paused" }, 503, cors0));
+
+  // Key
+  const who = await checkKey(request.headers.get("X-Api-Key") || "", origin);
+  const cors = corsHeaders(origin, who);
+  if (!who.ok) return out(json({ ok: false, error: who.error }, who.status, cors), who);
+
+  // Requests per minute
+  const ip = request.headers.get("CF-Connecting-IP") || "0";
+  if (!rateOk(ip + "|" + who.id, who.rate)) return out(json({ ok: false, error: "Too many requests, wait a minute" }, 429, { ...cors, "Retry-After": "60" }), who);
+
+  try {
+    if (route === "/token") return out(json(await makeToken(ip), 200, { ...cors, "Cache-Control": "no-store" }), who);
+    if ((route === "/detail" || route === "/play") && SET.require_token === "1") {
+      if (!(await tokenOk(request.headers.get("X-Token") || "", ip))) return out(json({ ok: false, error: "Missing or expired token, get a new one from /token" }, 401, cors), who);
+    }
+    if (route.startsWith("/raw/")) return out(await raw(route, url, cors, ctx), who);
+    const handler = ROUTES[route];
+    if (!handler) return out(json({ ok: false, error: "Unknown route" }, 404, cors), who);
+
+    // Whole answers are kept a while at Cloudflare. A change in the control panel starts fresh.
+    const ttl = TTL[route] || 0;
+    const cacheKey = new Request("https://cache.cinedor-api/v" + (SET.ver || "0") + route + "?" + sortedQuery(url), { method: "GET" });
+    if (ttl) {
+      const hit = await caches.default.match(cacheKey);
+      if (hit) { const r = new Response(hit.body, hit); for (const [k, v] of Object.entries(cors)) r.headers.set(k, v); return out(r, who); }
+    }
+    const body = await handler(url.searchParams);
+    const res = json(body, 200, { ...cors, "Cache-Control": "private, max-age=" + Math.min(ttl, 300) });
+    if (ttl && body && body.ok !== false) {
+      const keep = new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=" + ttl } });
+      ctx.waitUntil(caches.default.put(cacheKey, keep));
+    }
+    return out(res, who);
+  } catch (e) {
+    return out(json({ ok: false, error: "Server error" }, 500, cors), who);
+  }
+}
+
+// ====================================================================================
+// /raw/<server>/<path>: the server's own answer, unchanged, for the Cinedor app's own code.
+// Only list / search / detail pages (JSON or HTML); never video files or the video relay.
+// ====================================================================================
+const RAW = {
+  s2: { base: () => [E.S2_URL], ok: /^\/(home|list|search|detail|qualities)$/, type: "json" },
+  s4: { base: () => [E.S4_URL], ok: /^\/(home|list|search|detail|all|show)$/, type: "json" },
+  s3: { base: () => [bdWorking].concat(BD_HOSTS).filter((b, i, a) => b && a.indexOf(b) === i), ok: /^\/wp-json\/wp\/v2\/(posts|categories)$/, type: "json" },
+  rt: { base: () => [RT_BASE], ok: /^\/($|types\/[\w-]+$|categories\/[\w-]+$|genres\/[\w-]+$|languages\/[\w-]+$|post\/[\w.-]+$|api\/search$)/, type: "any" },
+};
+const RAW_TTL = { s2: 300, s4: 300, s3: 600, rt: 600 };
+async function raw(route, url, cors, ctx) {
+  const m = route.match(/^\/raw\/(s2|s3|s4|rt)(\/.*)?$/);
+  const src = m && m[1];
+  const path = (m && m[2]) || "/";
+  const r = src && RAW[src];
+  if (!r || !r.ok.test(path)) return json({ ok: false, error: "Not allowed" }, 404, cors);
+  if (off(src === "s4" ? "s4" : src)) return json({ ok: false, error: "This server is switched off" }, 503, cors);
+  const ttl = /\/(detail|qualities)$/.test(path) ? 120 : RAW_TTL[src];
+  const cacheKey = new Request("https://cache.cinedor-api/v" + (SET.ver || "0") + "/raw/" + src + path + "?" + sortedQuery(url), { method: "GET" });
+  const hit = await caches.default.match(cacheKey);
+  if (hit) { const res = new Response(hit.body, hit); for (const [k, v] of Object.entries(cors)) res.headers.set(k, v); return res; }
+  for (const base of r.base()) {
+    const ctl = new AbortController();
+    // Give up after 12 s: the app then goes straight to the server's own address and still
+    // has plenty of its 30-second wait left.
+    const t = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const res = await fetch(base + path + url.search, { headers: { ...UA, Accept: r.type === "json" ? "application/json" : "text/html,application/json,*/*" }, signal: ctl.signal });
+      const ct = res.headers.get("Content-Type") || "";
+      if (!/json|html|text/i.test(ct)) { note(base, "Not a page"); continue; }
+      const text = await res.text();
+      if (text.length > 6e6) continue;
+      if (!res.ok && !(src === "s4" && text.trim().startsWith("{"))) { note(base, "HTTP " + res.status); continue; }
+      if (src === "s3") bdWorking = base;
+      note(base, "");
+      const headers = { "Content-Type": ct || "application/json; charset=utf-8" };
+      if (res.ok) ctx.waitUntil(caches.default.put(cacheKey, new Response(text, { headers: { ...headers, "Cache-Control": "public, max-age=" + ttl } })));
+      return new Response(text, { status: res.status, headers: { ...headers, ...cors, "Cache-Control": "private, max-age=60" } });
+    } catch (e) {
+      note(base, "Could not connect");
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  return json({ ok: false, error: "The server did not answer" }, 502, cors);
+}
+
+function pick(env) {
+  const out = {};
+  for (const k of ["ADMIN_PASSWORD", "TOKEN_SECRET", "S2_URL", "S4_URL", "TV_BASE"]) {
+    if (env && typeof env[k] === "string" && env[k].trim()) out[k] = k === "ADMIN_PASSWORD" ? env[k] : env[k].trim().replace(/\/+$/, "");
+  }
+  if (out.TV_BASE) out.TV_BASE += "/";
+  return out;
+}
+function corsHeaders(origin, who) {
+  const list = (who && who.origins) || [];
+  const allow = list.length ? (origin && list.includes(origin.replace(/\/+$/, "")) ? origin : "null") : "*";
+  return {
+    "Access-Control-Allow-Origin": allow,
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "X-Api-Key, X-Token, Content-Type",
+    "Access-Control-Max-Age": "86400",
+    Vary: "Origin",
+    "X-Content-Type-Options": "nosniff",
+  };
+}
+function json(body, status, headers) {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json; charset=utf-8", ...headers } });
+}
+function sortedQuery(url) {
+  const p = [...url.searchParams.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  return new URLSearchParams(p).toString();
+}
+
+// Requests per minute, per visitor and key (kept in this Worker's memory: a light limit, not exact).
+const hits = new Map();
+function rateOk(who, limit) {
+  const max = Number(limit) || Number(SET.rate) || 300;
+  const now = Date.now();
+  const h = hits.get(who);
+  if (!h || now - h.at > 60000) { hits.set(who, { at: now, n: 1 }); if (hits.size > 5000) hits.clear(); return true; }
+  h.n++;
+  return h.n <= max;
+}
+
+// ====================================================================================
+// Database: settings, keys, request log
+// ====================================================================================
+let schemaReady = false;
+async function schema() {
+  if (!DB || schemaReady) return;
+  await DB.batch([
+    DB.prepare("CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, key TEXT UNIQUE, name TEXT, created INTEGER, expires INTEGER, enabled INTEGER, origins TEXT, rate INTEGER)"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, kid TEXT, route TEXT, q TEXT, status INTEGER, ms INTEGER, country TEXT)"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS daily (day TEXT, kid TEXT, n INTEGER, err INTEGER, PRIMARY KEY (day, kid))"),
+    DB.prepare("CREATE INDEX IF NOT EXISTS logs_at ON logs (at)"),
+  ]);
+  schemaReady = true;
+}
+const SETTING_DEFAULTS = { require_key: "1", require_token: "0", api_off: "0", rate: "300", ver: "0" };
+let setAt = 0;
+async function loadSettings(force) {
+  if (!DB) { SET = { ...SETTING_DEFAULTS, require_key: "0" }; return; }
+  if (!force && Date.now() - setAt < 30000) return;
+  try {
+    await schema();
+    const { results } = await DB.prepare("SELECT k, v FROM settings").all();
+    SET = { ...SETTING_DEFAULTS };
+    for (const r of results || []) SET[r.k] = String(r.v);
+    setAt = Date.now();
+  } catch (e) {
+    SET = { ...SETTING_DEFAULTS };
+  }
+}
+// Day in Bangladesh time.
+const dayOf = (ms) => new Date(ms + 6 * 3600000).toISOString().slice(0, 10);
+
+const keyMem = new Map();
+async function checkKey(key, origin) {
+  const need = SET.require_key === "1" && DB;
+  if (!key) return need ? { ok: false, status: 401, error: "API key needed (X-Api-Key header)", id: "-" } : { ok: true, id: "open" };
+  let row = null;
+  if (DB) {
+    const hit = keyMem.get(key);
+    if (hit && Date.now() - hit.at < 60000) row = hit.row;
+    else {
+      try { await schema(); row = await DB.prepare("SELECT * FROM keys WHERE key = ?").bind(key).first(); } catch (e) { row = null; }
+      keyMem.set(key, { at: Date.now(), row });
+      if (keyMem.size > 2000) keyMem.clear();
+    }
+  }
+  if (!row) return need ? { ok: false, status: 401, error: "Wrong API key", id: "-" } : { ok: true, id: "open" };
+  const origins = String(row.origins || "").split(",").map((x) => x.trim().replace(/\/+$/, "")).filter(Boolean);
+  const who = { ok: true, id: row.id, name: row.name, rate: row.rate || 0, origins };
+  if (!row.enabled) return { ...who, ok: false, status: 403, error: "This key is turned off" };
+  if (row.expires && row.expires < Date.now()) return { ...who, ok: false, status: 403, error: "This key has expired" };
+  if (origins.length && origin && !origins.includes(origin.replace(/\/+$/, ""))) return { ...who, ok: false, status: 403, error: "This website is not allowed for this key" };
+  return who;
+}
+
+async function logRequest(who, route, url, status, ms, request) {
+  await schema();
+  const now = Date.now();
+  const q = [...url.searchParams.entries()].map(([k, v]) => k + "=" + v).join("&").slice(0, 160);
+  const country = (request.cf && request.cf.country) || "";
+  const kid = (who && who.id) || "-";
+  await DB.batch([
+    DB.prepare("INSERT INTO logs (at, kid, route, q, status, ms, country) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(now, kid, route, q, status, ms, country),
+    DB.prepare("INSERT INTO daily (day, kid, n, err) VALUES (?, ?, 1, ?) ON CONFLICT (day, kid) DO UPDATE SET n = n + 1, err = err + excluded.err").bind(dayOf(now), kid, status >= 400 ? 1 : 0),
+  ]);
+}
+
+// ====================================================================================
+// Tokens (short-lived, one IP). Signed with TOKEN_SECRET, or the admin password.
+// ====================================================================================
+async function hmac(secret, text) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(text));
+  return btoa(String.fromCharCode(...new Uint8Array(sig))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+const tokenSecret = () => E.TOKEN_SECRET || (E.ADMIN_PASSWORD ? "tok:" + E.ADMIN_PASSWORD : "");
+function sameText(a, b) {
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+async function makeToken(ip) {
+  if (SET.require_token !== "1" || !tokenSecret()) return { ok: true, token: "", expires: 0, note: "Tokens are off" };
+  const exp = Math.floor(Date.now() / 1000) + 600;
+  return { ok: true, token: exp + "." + (await hmac(tokenSecret(), exp + "." + ip)), expires: exp };
+}
+async function tokenOk(t, ip) {
+  if (!tokenSecret()) return true;
+  const [exp, sig] = String(t).split(".");
+  if (!exp || !sig || Number(exp) * 1000 < Date.now()) return false;
+  return sameText(await hmac(tokenSecret(), exp + "." + ip), sig);
+}
+
+// ====================================================================================
+// Control panel (/admin)
+// ====================================================================================
+const ADMIN_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<meta name=\"robots\" content=\"noindex, nofollow\">\n<title>Cinedor API control</title>\n<style>\n:root{\n  --bg:#0b0b0d; --card:#17171b; --line:#26262c; --field:#0f0f12;\n  --text:#f2f2f3; --mute:#a3a3ab; --red:#e50914; --red-dim:#7a0a10;\n  --ok:#2fbf71; --bad:#ff5a5f; --warn:#f5b13d;\n}\n*{box-sizing:border-box}\nhtml,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif;-webkit-text-size-adjust:100%}\nbody{min-height:100vh}\nbutton,input,select{font:inherit;color:inherit}\n.wrap{max-width:980px;margin:0 auto;padding:0 16px 40px}\nheader{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}\n.top{display:flex;align-items:center;gap:12px;max-width:980px;margin:0 auto;padding:12px 16px}\n.brand{font-weight:800;font-size:18px;letter-spacing:.2px}\n.brand b{color:var(--red)}\n.live{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mute);margin-left:auto}\n.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block}\n.dot.bad{background:var(--bad)} .dot.off{background:#5b5b63}\n.tabs{display:flex;gap:8px;overflow-x:auto;max-width:980px;margin:0 auto;padding:0 16px 12px;scrollbar-width:none}\n.tabs::-webkit-scrollbar{display:none}\n.tab{flex:none;border:1px solid var(--line);background:var(--card);border-radius:999px;padding:7px 14px;cursor:pointer;color:var(--mute)}\n.tab.on{color:var(--text);border-color:var(--red)}\n.btn{background:var(--red);color:#fff;border:0;border-radius:999px;padding:9px 16px;font-weight:600;cursor:pointer;white-space:nowrap}\n.btn.sm{padding:6px 12px;font-size:13px}\n.btn:disabled{opacity:.5;cursor:default}\n.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-top:16px}\n.card h2{font-size:15px;margin:0 0 12px;font-weight:700}\n.muted{color:var(--mute)}\n.small{font-size:13px}\n.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:16px}\n@media (min-width:720px){.tiles{grid-template-columns:repeat(4,minmax(0,1fr))}}\n.tile{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 16px}\n.tile .k{font-size:13px;color:var(--mute)}\n.tile .v{font-size:28px;font-weight:800;margin-top:2px;font-variant-numeric:tabular-nums}\n.tile .s{font-size:12px;color:var(--mute)}\n.chart{position:relative;height:170px;display:flex;align-items:flex-end;gap:2px;padding-top:8px;border-bottom:1px solid var(--line)}\n.bar{flex:1;min-width:0;height:100%;display:flex;align-items:flex-end;cursor:pointer;position:relative}\n.bar i{display:block;width:100%;background:var(--red);border-radius:4px 4px 0 0;min-height:0}\n.bar:hover i,.bar.on i{background:#ff3b45}\n.axis{display:flex;gap:2px;font-size:11px;color:var(--mute);margin-top:4px}\n.axis span{flex:1;text-align:center;min-width:0;overflow:hidden}\n.tip{position:absolute;top:0;transform:translateX(-50%);background:#000;border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:12px;white-space:nowrap;pointer-events:none;z-index:2}\n.rows{display:flex;flex-direction:column;gap:8px}\n.row{display:flex;align-items:center;gap:10px;min-width:0}\n.row .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.row .num{font-variant-numeric:tabular-nums;color:var(--mute)}\n.grid2{display:grid;gap:16px}\n@media (min-width:720px){.grid2{grid-template-columns:1fr 1fr}}\nlabel.f{display:block;font-size:13px;color:var(--mute);margin:10px 0 4px}\ninput.i,select.i{width:100%;background:var(--field);border:1px solid var(--line);border-radius:12px;padding:10px 12px;outline:none}\ninput.i:focus,select.i:focus{border-color:var(--red)}\n.chips{display:flex;flex-wrap:wrap;gap:8px}\n.chip{border:1px solid var(--line);background:var(--field);border-radius:999px;padding:6px 12px;cursor:pointer;font-size:13px;color:var(--mute)}\n.chip.on{border-color:var(--red);color:var(--text)}\n.key{border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:12px}\n.key .head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.key .title{font-weight:700;font-size:15px}\n.badge{font-size:12px;border-radius:999px;padding:2px 9px;border:1px solid var(--line)}\n.badge.active{color:var(--ok);border-color:#1f5a3a}\n.badge.expired{color:var(--warn);border-color:#5c4419}\n.badge.off{color:var(--mute)}\n.code{display:flex;gap:8px;align-items:center;margin-top:10px;background:var(--field);border:1px solid var(--line);border-radius:12px;padding:8px 10px}\n.code code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:13px ui-monospace,Menlo,Consolas,monospace}\n.meta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;margin-top:10px;font-size:13px}\n@media (min-width:720px){.meta{grid-template-columns:repeat(4,minmax(0,1fr))}}\n.meta b{display:block;font-weight:600;color:var(--text)}\n.meta span{color:var(--mute)}\n.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}\n.log{font-size:13px;border-top:1px solid var(--line);padding:9px 0;display:grid;grid-template-columns:auto 1fr auto;gap:2px 10px;align-items:center}\n.log:first-child{border-top:0}\n.st{font-weight:700;font-variant-numeric:tabular-nums}\n.st.ok{color:var(--ok)} .st.bad{color:var(--bad)}\n.log .what{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.log .when{color:var(--mute);font-variant-numeric:tabular-nums}\n.log .sub{grid-column:2 / 4;color:var(--mute);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.srv{display:flex;align-items:center;gap:10px;border-top:1px solid var(--line);padding:12px 0}\n.srv:first-child{border-top:0}\n.srv .name{flex:1;min-width:0}\n.srv .name small{display:block;color:var(--mute);font-size:12px}\n.switch{position:relative;width:46px;height:26px;flex:none}\n.switch input{opacity:0;width:0;height:0;position:absolute}\n.switch span{position:absolute;inset:0;background:#3a3a42;border-radius:999px;cursor:pointer;transition:.15s}\n.switch span:before{content:\"\";position:absolute;width:20px;height:20px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.15s}\n.switch input:checked+span{background:var(--red)}\n.switch input:checked+span:before{transform:translateX(20px)}\n.set{display:flex;align-items:center;gap:12px;border-top:1px solid var(--line);padding:12px 0}\n.set:first-child{border-top:0}\n.set .name{flex:1;min-width:0}\n.set .name small{display:block;color:var(--mute);font-size:12px}\npre.out{background:var(--field);border:1px solid var(--line);border-radius:12px;padding:12px;overflow:auto;max-height:420px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;margin:12px 0 0}\n.login{max-width:380px;margin:12vh auto 0;padding:0 16px}\n.login .card{padding:24px}\n.err{color:var(--bad);font-size:13px;min-height:18px;margin-top:8px}\n.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#000;border:1px solid var(--line);border-radius:999px;padding:9px 16px;font-size:14px;z-index:20;max-width:calc(100% - 32px)}\n.hide{display:none!important}\n.empty{color:var(--mute);font-size:14px;padding:8px 0}\n.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center}\n.filters select{width:auto}\ntable.t{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}\ntable.t td,table.t th{text-align:left;padding:6px 4px;border-top:1px solid var(--line)}\ntable.t th{color:var(--mute);font-weight:600}\ntable.t td.n{text-align:right;font-variant-numeric:tabular-nums}\ndetails summary{cursor:pointer;color:var(--mute);font-size:13px;margin-top:10px}\n</style>\n</head>\n<body>\n\n<div id=\"loginView\" class=\"login hide\">\n  <div class=\"brand\" style=\"text-align:center;font-size:22px\">Cinedor <b>API</b></div>\n  <div class=\"card\">\n    <h2>Sign in</h2>\n    <form id=\"loginForm\">\n      <label class=\"f\" for=\"pw\">Password</label>\n      <input class=\"i\" id=\"pw\" type=\"password\" autocomplete=\"current-password\" required>\n      <div class=\"err\" id=\"loginErr\"></div>\n      <button class=\"btn\" style=\"width:100%;margin-top:6px\" type=\"submit\">Sign in</button>\n    </form>\n  </div>\n</div>\n\n<div id=\"appView\" class=\"hide\">\n  <header>\n    <div class=\"top\">\n      <div class=\"brand\">Cinedor <b>API</b></div>\n      <div class=\"live\"><span class=\"dot\" id=\"liveDot\"></span><span id=\"liveText\">Live</span></div>\n      <button class=\"btn sm\" id=\"logout\" type=\"button\">Sign out</button>\n    </div>\n    <nav class=\"tabs\" id=\"tabs\">\n      <button class=\"tab on\" data-t=\"overview\" type=\"button\">Overview</button>\n      <button class=\"tab\" data-t=\"keys\" type=\"button\">Keys</button>\n      <button class=\"tab\" data-t=\"live\" type=\"button\">Live requests</button>\n      <button class=\"tab\" data-t=\"servers\" type=\"button\">Servers</button>\n      <button class=\"tab\" data-t=\"test\" type=\"button\">Test</button>\n      <button class=\"tab\" data-t=\"settings\" type=\"button\">Settings</button>\n    </nav>\n  </header>\n\n  <main class=\"wrap\">\n    <div id=\"needDb\" class=\"card hide\">\n      <h2>One step left: the database</h2>\n      <p class=\"muted\">Keys, settings and the live log are saved in a Cloudflare D1 database.</p>\n      <ol>\n        <li>Cloudflare &rarr; <b>Storage &amp; Databases</b> &rarr; <b>D1</b> &rarr; <b>Create</b> &rarr; name it <b>cinedor-api</b> &rarr; <b>Create</b></li>\n        <li>This Worker &rarr; <b>Bindings</b> &rarr; <b>Add binding</b> &rarr; <b>D1 database</b></li>\n        <li>Variable name: <b>DB</b>, database: <b>cinedor-api</b> &rarr; <b>Add binding</b></li>\n        <li>Open this page again.</li>\n      </ol>\n    </div>\n\n    <!-- Overview -->\n    <section data-p=\"overview\">\n      <div class=\"tiles\">\n        <div class=\"tile\"><div class=\"k\">Requests today</div><div class=\"v\" id=\"tToday\">\u2013</div><div class=\"s\" id=\"tTodayErr\">&nbsp;</div></div>\n        <div class=\"tile\"><div class=\"k\">Last hour</div><div class=\"v\" id=\"tHour\">\u2013</div><div class=\"s\" id=\"tHourMs\">&nbsp;</div></div>\n        <div class=\"tile\"><div class=\"k\">Active keys</div><div class=\"v\" id=\"tKeys\">\u2013</div><div class=\"s\" id=\"tKeysSub\">&nbsp;</div></div>\n        <div class=\"tile\"><div class=\"k\">Servers working</div><div class=\"v\" id=\"tSrv\">\u2013</div><div class=\"s\" id=\"tSrvSub\">&nbsp;</div></div>\n      </div>\n      <div class=\"card\">\n        <h2>Requests, last 14 days</h2>\n        <div class=\"chart\" id=\"chart\" role=\"img\" aria-label=\"Requests per day\"></div>\n        <div class=\"axis\" id=\"axis\"></div>\n        <details><summary>Show as a table</summary><table class=\"t\" id=\"dayTable\"></table></details>\n      </div>\n      <div class=\"grid2\">\n        <div class=\"card\"><h2>Most used routes (24 hours)</h2><div class=\"rows\" id=\"routes\"></div></div>\n        <div class=\"card\"><h2>Countries (24 hours)</h2><div class=\"rows\" id=\"countries\"></div></div>\n      </div>\n    </section>\n\n    <!-- Keys -->\n    <section data-p=\"keys\" class=\"hide\">\n      <div class=\"card\">\n        <h2>New key</h2>\n        <form id=\"newKey\">\n          <label class=\"f\" for=\"kName\">Name (who uses it)</label>\n          <input class=\"i\" id=\"kName\" maxlength=\"60\" placeholder=\"Cinedor app\" required>\n          <label class=\"f\">How long it works</label>\n          <div class=\"chips\" id=\"kDays\">\n            <button type=\"button\" class=\"chip\" data-d=\"1\">1 day</button>\n            <button type=\"button\" class=\"chip\" data-d=\"7\">7 days</button>\n            <button type=\"button\" class=\"chip on\" data-d=\"30\">1 month</button>\n            <button type=\"button\" class=\"chip\" data-d=\"90\">3 months</button>\n            <button type=\"button\" class=\"chip\" data-d=\"180\">6 months</button>\n            <button type=\"button\" class=\"chip\" data-d=\"365\">1 year</button>\n            <button type=\"button\" class=\"chip\" data-d=\"0\">No end</button>\n            <button type=\"button\" class=\"chip\" data-d=\"c\">Other</button>\n          </div>\n          <input class=\"i hide\" id=\"kCustom\" type=\"number\" min=\"1\" max=\"36500\" inputmode=\"numeric\" placeholder=\"Number of days\" style=\"margin-top:8px\">\n          <label class=\"f\" for=\"kRate\">Requests per minute (empty = the default)</label>\n          <input class=\"i\" id=\"kRate\" type=\"number\" min=\"1\" max=\"100000\" inputmode=\"numeric\" placeholder=\"300\">\n          <label class=\"f\" for=\"kOrigins\">Only these websites (optional, for browser use)</label>\n          <input class=\"i\" id=\"kOrigins\" placeholder=\"https://cinedor.netlify.app\">\n          <button class=\"btn\" type=\"submit\" style=\"margin-top:14px\">Make key</button>\n        </form>\n      </div>\n      <div class=\"card\">\n        <div class=\"filters\"><h2 style=\"margin:0;flex:1\">All keys</h2>\n          <select class=\"i\" id=\"kFilter\"><option value=\"\">All</option><option value=\"active\">Active</option><option value=\"expired\">Expired</option><option value=\"off\">Off</option></select>\n        </div>\n        <div id=\"keyList\"></div>\n        <div class=\"muted small\" id=\"openUse\" style=\"margin-top:12px\"></div>\n      </div>\n    </section>\n\n    <!-- Live -->\n    <section data-p=\"live\" class=\"hide\">\n      <div class=\"card\">\n        <div class=\"filters\">\n          <h2 style=\"margin:0;flex:1\">Live requests</h2>\n          <select class=\"i\" id=\"lKey\"><option value=\"\">All keys</option></select>\n          <select class=\"i\" id=\"lStatus\"><option value=\"\">All</option><option value=\"err\">Errors only</option></select>\n          <button class=\"btn sm\" id=\"lPause\" type=\"button\">Pause</button>\n        </div>\n        <div class=\"muted small\" style=\"margin-top:6px\">New requests show up every 3 seconds. The log keeps 3 days.</div>\n        <div id=\"logList\" style=\"margin-top:8px\"></div>\n      </div>\n    </section>\n\n    <!-- Servers -->\n    <section data-p=\"servers\" class=\"hide\">\n      <div class=\"card\">\n        <div class=\"filters\"><h2 style=\"margin:0;flex:1\">Servers</h2><button class=\"btn sm\" id=\"sCheck\" type=\"button\">Check now</button></div>\n        <div class=\"muted small\" style=\"margin-top:6px\">Checked every 60 seconds while this page is open. The switch turns a server on or off in the API.</div>\n        <div id=\"srvList\" style=\"margin-top:8px\"></div>\n      </div>\n    </section>\n\n    <!-- Test -->\n    <section data-p=\"test\" class=\"hide\">\n      <div class=\"card\">\n        <h2>Try the API</h2>\n        <div class=\"chips\" id=\"tryChips\">\n          <button type=\"button\" class=\"chip\" data-p=\"/home\">Home</button>\n          <button type=\"button\" class=\"chip\" data-p=\"/list?cat=new&page=1\">Latest</button>\n          <button type=\"button\" class=\"chip\" data-p=\"/list?cat=movies&page=1\">Movies</button>\n          <button type=\"button\" class=\"chip\" data-p=\"/list?cat=series&page=1\">Series</button>\n          <button type=\"button\" class=\"chip\" data-p=\"/list?cat=anime&page=1\">Anime</button>\n          <button type=\"button\" class=\"chip\" data-p=\"/list?cat=bangla&page=1\">Bangla</button>\n          <button type=\"button\" class=\"chip\" data-p=\"/search?q=avatar\">Search</button>\n          <button type=\"button\" class=\"chip\" data-p=\"/tv\">Live TV</button>\n          <button type=\"button\" class=\"chip\" data-p=\"/sports\">Sports</button>\n                  </div>\n        <form id=\"tryForm\" style=\"display:flex;gap:8px;margin-top:12px\">\n          <input class=\"i\" id=\"tryPath\" value=\"/home\" spellcheck=\"false\" autocapitalize=\"off\">\n          <button class=\"btn\" type=\"submit\">Run</button>\n        </form>\n        <div class=\"muted small\" id=\"tryInfo\" style=\"margin-top:8px\"></div>\n        <div id=\"tryCards\"></div>\n        <pre class=\"out hide\" id=\"tryOut\"></pre>\n      </div>\n    </section>\n\n    <!-- Settings -->\n    <section data-p=\"settings\" class=\"hide\">\n      <div class=\"card\">\n        <h2>Protection</h2>\n        <div class=\"set\"><div class=\"name\">Key required<small>Without a working key the API answers nothing.</small></div>\n          <label class=\"switch\"><input type=\"checkbox\" data-s=\"require_key\"><span></span></label></div>\n        <div class=\"set\"><div class=\"name\">Token for videos<small>/detail and /play also need a 10-minute token from /token.</small></div>\n          <label class=\"switch\"><input type=\"checkbox\" data-s=\"require_token\"><span></span></label></div>\n        <div class=\"set\"><div class=\"name\">Pause the whole API<small>Every app and website gets \"The API is paused\".</small></div>\n          <label class=\"switch\"><input type=\"checkbox\" data-s=\"api_off\"><span></span></label></div>\n        <div class=\"set\"><div class=\"name\">Default requests per minute<small>For keys without their own number.</small></div>\n          <input class=\"i\" id=\"sRate\" type=\"number\" min=\"1\" max=\"100000\" inputmode=\"numeric\" style=\"width:110px\"></div>\n      </div>\n      <div class=\"card\">\n        <h2>Log</h2>\n        <p class=\"muted small\" style=\"margin-top:0\">Deletes the request log and the day counts. Keys stay.</p>\n        <button class=\"btn\" id=\"clearLog\" type=\"button\">Clear the log</button>\n      </div>\n      <div class=\"card\">\n        <h2>Address for apps</h2>\n        <div class=\"code\"><code id=\"apiBase\"></code><button class=\"btn sm\" type=\"button\" data-copy=\"apiBase\">Copy</button></div>\n        <p class=\"muted small\">Send the key in the <b>X-Api-Key</b> header with every request.</p>\n      </div>\n    </section>\n  </main>\n</div>\n\n<div class=\"toast hide\" id=\"toast\"></div>\n\n<script>\n(function () {\n  \"use strict\";\n  var $ = function (id) { return document.getElementById(id); };\n  var esc = function (s) { return String(s == null ? \"\" : s).replace(/[&<>\"']/g, function (c) { return { \"&\": \"&amp;\", \"<\": \"&lt;\", \">\": \"&gt;\", '\"': \"&quot;\", \"'\": \"&#39;\" }[c]; }); };\n  var fmt = function (n) { return Number(n || 0).toLocaleString(\"en\"); };\n  var tab = \"overview\";\n  var timers = [];\n  var lastLog = 0, paused = false, keyNames = {};\n  var SERVER_NAMES = { s1: \"Cinedor 1 (MovieBox)\", s2: \"Cinedor 2\", s3: \"Cinedor 3\", s4: \"Cinedor 4 (MovieNestBD)\", rt: \"Embed server\", tv: \"Live TV\", al: \"AniList (anime check)\" };\n\n  function toast(t) { var el = $(\"toast\"); el.textContent = t; el.classList.remove(\"hide\"); clearTimeout(toast.t); toast.t = setTimeout(function () { el.classList.add(\"hide\"); }, 2200); }\n  function ago(ms) {\n    if (!ms) return \"never\";\n    var s = Math.round((Date.now() - ms) / 1000);\n    if (s < 60) return s + \"s ago\"; if (s < 3600) return Math.round(s / 60) + \"m ago\"; if (s < 86400) return Math.round(s / 3600) + \"h ago\";\n    return Math.round(s / 86400) + \"d ago\";\n  }\n  function when(ms) { return ms ? new Date(ms).toLocaleString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", hour: \"2-digit\", minute: \"2-digit\" }) : \"No end\"; }\n  function left(ms) {\n    if (!ms) return \"No end\";\n    var d = (ms - Date.now()) / 864e5;\n    if (d < 0) return \"Ended \" + Math.ceil(-d) + \" days ago\";\n    if (d < 1) return Math.max(1, Math.round(d * 24)) + \" hours left\";\n    return Math.ceil(d) + \" days left\";\n  }\n\n  function api(path, body) {\n    return fetch(\"/admin/api/\" + path, {\n      method: body ? \"POST\" : \"GET\", credentials: \"same-origin\",\n      headers: body ? { \"X-Admin\": \"1\", \"Content-Type\": \"application/json\" } : { \"X-Admin\": \"1\" },\n      body: body ? JSON.stringify(body) : undefined,\n    }).then(function (r) { return r.json().catch(function () { return { ok: false, error: \"Bad answer\" }; }).then(function (j) { if (r.status === 401 && j.error === \"login\") { showLogin(); throw new Error(\"login\"); } setLive(true); return j; }); },\n      function (e) { setLive(false); throw e; });\n  }\n  function setLive(ok) { $(\"liveDot\").className = \"dot\" + (ok ? \"\" : \" bad\"); $(\"liveText\").textContent = ok ? \"Live\" : \"Offline\"; }\n\n  // ---------- login ----------\n  function showLogin() { stopTimers(); $(\"appView\").classList.add(\"hide\"); $(\"loginView\").classList.remove(\"hide\"); $(\"pw\").focus(); }\n  function showApp() { $(\"loginView\").classList.add(\"hide\"); $(\"appView\").classList.remove(\"hide\"); go(tab); }\n  $(\"loginForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    $(\"loginErr\").textContent = \"\";\n    fetch(\"/admin/login\", { method: \"POST\", credentials: \"same-origin\", headers: { \"Content-Type\": \"application/json\" }, body: JSON.stringify({ password: $(\"pw\").value }) })\n      .then(function (r) { return r.json(); }).then(function (j) { if (j.ok) { $(\"pw\").value = \"\"; showApp(); } else $(\"loginErr\").textContent = j.error || \"Could not sign in\"; })\n      .catch(function () { $(\"loginErr\").textContent = \"No connection\"; });\n  });\n  $(\"logout\").addEventListener(\"click\", function () { fetch(\"/admin/logout\", { method: \"POST\", credentials: \"same-origin\" }).then(showLogin); });\n\n  // ---------- tabs ----------\n  function stopTimers() { timers.forEach(clearInterval); timers = []; }\n  function go(t) {\n    tab = t; stopTimers();\n    document.querySelectorAll(\".tab\").forEach(function (b) { b.classList.toggle(\"on\", b.getAttribute(\"data-t\") === t); });\n    document.querySelectorAll(\"section[data-p]\").forEach(function (s) { s.classList.toggle(\"hide\", s.getAttribute(\"data-p\") !== t); });\n    if (t === \"overview\") { loadOverview(); loadServers(true); timers.push(setInterval(loadOverview, 10000)); }\n    if (t === \"keys\") { loadKeys(); timers.push(setInterval(loadKeys, 15000)); }\n    if (t === \"live\") { lastLog = 0; $(\"logList\").innerHTML = \"\"; loadKeyNames().then(loadLogs); timers.push(setInterval(function () { if (!paused) loadLogs(); }, 3000)); }\n    if (t === \"servers\") { loadServers(); timers.push(setInterval(loadServers, 60000)); }\n    if (t === \"settings\") loadSettings();\n  }\n  $(\"tabs\").addEventListener(\"click\", function (e) { var b = e.target.closest(\".tab\"); if (b) go(b.getAttribute(\"data-t\")); });\n\n  function dbCheck(j) { var need = j && j.needDb; $(\"needDb\").classList.toggle(\"hide\", !need); return !need; }\n\n  // ---------- overview ----------\n  function loadOverview() {\n    api(\"overview\").then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      $(\"tToday\").textContent = fmt(j.today.n);\n      $(\"tTodayErr\").textContent = fmt(j.today.err) + \" with an error\";\n      $(\"tHour\").textContent = fmt(j.lastHour.n);\n      $(\"tHourMs\").textContent = j.lastHour.n ? \"about \" + fmt(j.lastHour.ms) + \" ms each\" : \"no requests\";\n      $(\"tKeys\").textContent = fmt(j.keys.active);\n      $(\"tKeysSub\").textContent = fmt(j.keys.expired) + \" expired, \" + fmt(j.keys.off) + \" off\";\n      drawChart(j.days);\n      list($(\"routes\"), j.routes.map(function (r) { return [r.route, r.n]; }));\n      list($(\"countries\"), j.countries.map(function (r) { return [r.country, r.n]; }));\n    }).catch(function () {});\n  }\n  function list(el, rows) {\n    if (!rows.length) { el.innerHTML = '<div class=\"empty\">Nothing yet</div>'; return; }\n    el.innerHTML = rows.map(function (r) { return '<div class=\"row\"><span class=\"name\">' + esc(r[0]) + '</span><span class=\"num\">' + fmt(r[1]) + \"</span></div>\"; }).join(\"\");\n  }\n  function drawChart(days) {\n    var max = Math.max.apply(null, days.map(function (d) { return d.n; }).concat([1]));\n    var c = $(\"chart\");\n    c.innerHTML = days.map(function (d, i) {\n      var h = d.n ? Math.max(2, Math.round(d.n / max * 100)) : 0;\n      return '<div class=\"bar\" data-i=\"' + i + '\"><i style=\"height:' + h + '%\"></i></div>';\n    }).join(\"\") + '<div class=\"tip hide\" id=\"tip\"></div>';\n    $(\"axis\").innerHTML = days.map(function (d, i) { return \"<span>\" + (i % 2 === 1 || days.length < 8 ? Number(d.day.slice(8)) : \"\") + \"</span>\"; }).join(\"\");\n    $(\"dayTable\").innerHTML = \"<tr><th>Day</th><th class='n'>Requests</th><th class='n'>Errors</th></tr>\" + days.slice().reverse().map(function (d) { return \"<tr><td>\" + esc(d.day) + \"</td><td class='n'>\" + fmt(d.n) + \"</td><td class='n'>\" + fmt(d.err) + \"</td></tr>\"; }).join(\"\");\n    var show = function (bar) {\n      var tip = $(\"tip\"); if (!bar) { tip.classList.add(\"hide\"); return; }\n      var d = days[Number(bar.getAttribute(\"data-i\"))];\n      c.querySelectorAll(\".bar\").forEach(function (b) { b.classList.toggle(\"on\", b === bar); });\n      tip.innerHTML = \"<b>\" + esc(new Date(d.day + \"T00:00:00\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\" })) + \"</b> &nbsp;\" + fmt(d.n) + \" requests, \" + fmt(d.err) + \" errors\";\n      tip.classList.remove(\"hide\");\n      var x = bar.offsetLeft + bar.offsetWidth / 2, w = tip.offsetWidth;\n      tip.style.left = Math.min(Math.max(x, w / 2), c.offsetWidth - w / 2) + \"px\";\n    };\n    c.onmousemove = function (e) { show(e.target.closest(\".bar\")); };\n    c.onclick = function (e) { show(e.target.closest(\".bar\")); };\n    c.onmouseleave = function () { show(null); c.querySelectorAll(\".bar\").forEach(function (b) { b.classList.remove(\"on\"); }); };\n  }\n\n  // ---------- keys ----------\n  var kDays = \"30\";\n  $(\"kDays\").addEventListener(\"click\", function (e) {\n    var b = e.target.closest(\".chip\"); if (!b) return;\n    kDays = b.getAttribute(\"data-d\");\n    $(\"kDays\").querySelectorAll(\".chip\").forEach(function (x) { x.classList.toggle(\"on\", x === b); });\n    $(\"kCustom\").classList.toggle(\"hide\", kDays !== \"c\");\n  });\n  $(\"newKey\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    var days = kDays === \"c\" ? Number($(\"kCustom\").value) : Number(kDays);\n    if (kDays === \"c\" && !(days > 0)) { toast(\"Type the number of days\"); return; }\n    api(\"keys/create\", { name: $(\"kName\").value, days: days, rate: $(\"kRate\").value, origins: $(\"kOrigins\").value }).then(function (j) {\n      if (!j.ok) { toast(j.error || \"Could not make the key\"); return; }\n      $(\"kName\").value = \"\"; $(\"kRate\").value = \"\"; $(\"kOrigins\").value = \"\";\n      toast(\"Key made\"); loadKeys();\n    }).catch(function () {});\n  });\n  $(\"kFilter\").addEventListener(\"change\", function () { loadKeys(); });\n  function loadKeys() {\n    api(\"keys\").then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      var f = $(\"kFilter\").value;\n      var ks = j.keys.filter(function (k) { return !f || k.state === f; });\n      var stateName = { active: \"Active\", expired: \"Expired\", off: \"Off\" };\n      $(\"keyList\").innerHTML = ks.length ? ks.map(function (k) {\n        return '<div class=\"key\" data-id=\"' + esc(k.id) + '\">' +\n          '<div class=\"head\"><span class=\"title\">' + esc(k.name) + '</span><span class=\"badge ' + k.state + '\">' + stateName[k.state] + \"</span></div>\" +\n          '<div class=\"code\"><code id=\"k_' + esc(k.id) + '\">' + esc(k.key) + '</code><button class=\"btn sm\" type=\"button\" data-copy=\"k_' + esc(k.id) + '\">Copy</button></div>' +\n          '<div class=\"meta\">' +\n          \"<div><span>Ends</span><b>\" + esc(when(k.expires)) + \"</b></div>\" +\n          \"<div><span>Time left</span><b>\" + esc(left(k.expires)) + \"</b></div>\" +\n          \"<div><span>Today</span><b>\" + fmt(k.today) + \"</b></div>\" +\n          \"<div><span>All time</span><b>\" + fmt(k.total) + \"</b></div>\" +\n          \"<div><span>Last used</span><b>\" + esc(ago(k.last)) + \"</b></div>\" +\n          \"<div><span>Per minute</span><b>\" + (k.rate ? fmt(k.rate) : \"Default\") + \"</b></div>\" +\n          '<div style=\"grid-column:span 2\"><span>Websites</span><b>' + esc(k.origins ? k.origins.split(\",\").join(\", \") : \"Any\") + \"</b></div>\" +\n          \"</div>\" +\n          '<div class=\"actions\">' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"toggle\" data-v=\"' + (k.enabled ? 0 : 1) + '\">' + (k.enabled ? \"Turn off\" : \"Turn on\") + \"</button>\" +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"add\" data-v=\"30\">+1 month</button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"add\" data-v=\"365\">+1 year</button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"days\">Set days</button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"never\">No end</button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"edit\">Edit</button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"new\">New key text</button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"del\">Delete</button>' +\n          \"</div></div>\";\n      }).join(\"\") : '<div class=\"empty\">No keys' + (f ? \" here\" : \" yet. Make one above.\") + \"</div>\";\n      var o = j.open || {};\n      $(\"openUse\").textContent = o.total ? \"Requests without a key: \" + fmt(o.today || 0) + \" today, \" + fmt(o.total) + \" in all.\" : \"\";\n    }).catch(function () {});\n  }\n  $(\"keyList\").addEventListener(\"click\", function (e) {\n    var b = e.target.closest(\"[data-a]\"); if (!b) return;\n    var id = b.closest(\".key\").getAttribute(\"data-id\"), a = b.getAttribute(\"data-a\"), v = b.getAttribute(\"data-v\");\n    var send = function (body, msg) { api(\"keys/update\", Object.assign({ id: id }, body)).then(function (j) { toast(j.ok ? msg : j.error || \"Could not save\"); loadKeys(); }).catch(function () {}); };\n    if (a === \"toggle\") send({ enabled: v === \"1\" }, v === \"1\" ? \"Key on\" : \"Key off\");\n    if (a === \"add\") send({ addDays: Number(v) }, \"Time added\");\n    if (a === \"never\") send({ never: true }, \"The key has no end now\");\n    if (a === \"days\") { var d = prompt(\"Days from now (0 = no end)\", \"30\"); if (d !== null && d !== \"\" && Number(d) >= 0) send({ setDays: Number(d) }, \"Saved\"); }\n    if (a === \"edit\") {\n      var name = prompt(\"Name\", b.closest(\".key\").querySelector(\".title\").textContent); if (name === null) return;\n      var rate = prompt(\"Requests per minute (empty = default)\", \"\"); if (rate === null) return;\n      var orig = prompt(\"Only these websites (comma between, empty = any)\", \"\"); if (orig === null) return;\n      send({ name: name, rate: rate, origins: orig }, \"Saved\");\n    }\n    if (a === \"new\" && confirm(\"Make new key text? The old text stops working at once.\")) send({ newKey: true }, \"New key text made\");\n    if (a === \"del\" && confirm(\"Delete this key? Apps using it stop working.\")) api(\"keys/delete\", { id: id }).then(function () { toast(\"Key deleted\"); loadKeys(); }).catch(function () {});\n  });\n\n  // ---------- live requests ----------\n  function loadKeyNames() {\n    return api(\"keys\").then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      keyNames = { open: \"No key\", \"-\": \"Refused\" };\n      j.keys.forEach(function (k) { keyNames[k.id] = k.name; });\n      var sel = $(\"lKey\"), cur = sel.value;\n      sel.innerHTML = '<option value=\"\">All keys</option><option value=\"open\">No key</option><option value=\"-\">Refused</option>' + j.keys.map(function (k) { return '<option value=\"' + esc(k.id) + '\">' + esc(k.name) + \"</option>\"; }).join(\"\");\n      sel.value = cur;\n    }).catch(function () {});\n  }\n  function loadLogs() {\n    var q = \"logs?after=\" + lastLog + \"&kid=\" + encodeURIComponent($(\"lKey\").value) + \"&status=\" + $(\"lStatus\").value;\n    api(q).then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      if (!j.logs.length) { if (!$(\"logList\").children.length) $(\"logList\").innerHTML = '<div class=\"empty\" id=\"noLogs\">No requests yet</div>'; return; }\n      var nl = $(\"noLogs\"); if (nl) nl.remove();\n      lastLog = Math.max(lastLog, j.logs[0].id);\n      var html = j.logs.map(function (l) {\n        var ok = l.status < 400;\n        return '<div class=\"log\"><span class=\"st ' + (ok ? \"ok\" : \"bad\") + '\">' + l.status + '</span><span class=\"what\">' + esc(l.route) + (l.q ? '<span class=\"muted\"> ?' + esc(l.q) + \"</span>\" : \"\") + '</span><span class=\"when\">' + new Date(l.at).toLocaleTimeString(\"en-GB\") + \"</span>\" +\n          '<span></span><span class=\"sub\">' + esc(l.kname || keyNames[l.kid] || l.kid) + \" \u00b7 \" + fmt(l.ms) + \" ms\" + (l.country ? \" \u00b7 \" + esc(l.country) : \"\") + \"</span></div>\";\n      }).join(\"\");\n      var box = $(\"logList\");\n      box.insertAdjacentHTML(\"afterbegin\", html);\n      while (box.children.length > 300) box.lastChild.remove();\n    }).catch(function () {});\n  }\n  [\"lKey\", \"lStatus\"].forEach(function (id) { $(id).addEventListener(\"change\", function () { lastLog = 0; $(\"logList\").innerHTML = \"\"; loadLogs(); }); });\n  $(\"lPause\").addEventListener(\"click\", function () { paused = !paused; this.textContent = paused ? \"Resume\" : \"Pause\"; });\n\n  // ---------- servers ----------\n  var settings = {};\n  function loadServers(tilesOnly) {\n    if (!tilesOnly) $(\"srvList\").innerHTML = '<div class=\"empty\">Checking\u2026</div>';\n    api(\"servers\").then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      var mine = j.servers.filter(function (s) { return !s.byApp; });\n      var up = mine.filter(function (s) { return s.ok; }).length;\n      $(\"tSrv\").textContent = up + \" / \" + mine.length;\n      var down = mine.filter(function (s) { return !s.ok; }).map(function (s) { return s.name; });\n      $(\"tSrvSub\").textContent = down.length ? \"Not answering: \" + down.join(\", \") : \"All answering\";\n      if (tilesOnly) return;\n      $(\"srvList\").innerHTML = j.servers.map(function (s) {\n        var sw = s.id !== \"al\" ? '<label class=\"switch\" title=\"On in the API\"><input type=\"checkbox\" data-sv=\"' + s.id + '\"' + (s.switchedOff ? \"\" : \" checked\") + \"><span></span></label>\" : \"\";\n        if (s.byApp) return '<div class=\"srv\"><span class=\"dot off\"></span><div class=\"name\">' + esc(s.name) + \"<small>\" + esc(s.note) + \"</small></div></div>\";\n        return '<div class=\"srv\"><span class=\"dot' + (s.ok ? \"\" : \" bad\") + '\"></span><div class=\"name\">' + esc(s.name) +\n          \"<small>\" + (s.ok ? \"Working\" : \"Not answering\") + \" \u00b7 \" + fmt(s.ms) + \" ms\" + (s.note ? \" \u00b7 \" + esc(s.note) : \"\") + (s.switchedOff ? \" \u00b7 switched off in the API\" : \"\") + \"</small></div>\" + sw + \"</div>\";\n      }).join(\"\");\n    }).catch(function () {});\n  }\n  $(\"sCheck\").addEventListener(\"click\", function () { loadServers(); });\n  $(\"srvList\").addEventListener(\"change\", function (e) {\n    var i = e.target.closest(\"[data-sv]\"); if (!i) return;\n    var body = {}; body[\"off_\" + i.getAttribute(\"data-sv\")] = !i.checked;\n    api(\"settings\", body).then(function (j) { toast(j.ok ? (i.checked ? \"Server on\" : \"Server off\") : \"Could not save\"); loadServers(); }).catch(function () {});\n  });\n\n  // ---------- test ----------\n  $(\"tryChips\").addEventListener(\"click\", function (e) { var b = e.target.closest(\".chip\"); if (!b) return; $(\"tryPath\").value = b.getAttribute(\"data-p\"); runTry(); });\n  $(\"tryForm\").addEventListener(\"submit\", function (e) { e.preventDefault(); runTry(); });\n  function runTry() {\n    var p = $(\"tryPath\").value.trim() || \"/home\";\n    $(\"tryInfo\").textContent = \"Running\u2026\"; $(\"tryOut\").classList.add(\"hide\"); $(\"tryCards\").innerHTML = \"\";\n    api(\"try?path=\" + encodeURIComponent(p)).then(function (j) {\n      if (!dbCheck(j)) return;\n      if (!j.ok) { $(\"tryInfo\").textContent = j.error || \"Error\"; return; }\n      var b = j.body || {};\n      var items = b.items || (b.sections ? [].concat.apply([], b.sections.map(function (s) { return s.items; })) : []);\n      $(\"tryInfo\").textContent = \"Took \" + fmt(j.ms) + \" ms\" + (items.length ? \" \u00b7 \" + fmt(items.length) + \" titles\" : \"\") + (b.channels ? \" \u00b7 \" + fmt(b.channels.length) + \" channels\" : \"\") + (b.ok === false ? \" \u00b7 \" + (b.error || \"\") : \"\");\n      $(\"tryCards\").innerHTML = items.length ? '<div class=\"rows\" style=\"margin-top:10px\">' + items.slice(0, 12).map(function (it) {\n        return '<div class=\"row\"><span class=\"badge\">' + esc(it.src) + '</span><span class=\"name\">' + esc(it.name || it.title) + '</span><span class=\"num\">' + esc(it.year || \"\") + \"</span></div>\";\n      }).join(\"\") + \"</div>\" : \"\";\n      var out = $(\"tryOut\"); out.textContent = JSON.stringify(b, null, 2).slice(0, 60000); out.classList.remove(\"hide\");\n    }).catch(function () { $(\"tryInfo\").textContent = \"No connection\"; });\n  }\n\n  // ---------- settings ----------\n  function loadSettings() {\n    api(\"overview\").then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      settings = j.settings || {};\n      document.querySelectorAll(\"[data-s]\").forEach(function (i) { i.checked = settings[i.getAttribute(\"data-s\")] === \"1\"; });\n      $(\"sRate\").value = settings.rate || 300;\n    }).catch(function () {});\n  }\n  document.querySelectorAll(\"[data-s]\").forEach(function (i) {\n    i.addEventListener(\"change\", function () {\n      var k = i.getAttribute(\"data-s\");\n      if (k === \"api_off\" && i.checked && !confirm(\"Pause the API for every app and website?\")) { i.checked = false; return; }\n      var body = {}; body[k] = i.checked;\n      api(\"settings\", body).then(function (j) { toast(j.ok ? \"Saved\" : \"Could not save\"); }).catch(function () {});\n    });\n  });\n  $(\"sRate\").addEventListener(\"change\", function () { api(\"settings\", { rate: $(\"sRate\").value }).then(function (j) { toast(j.ok ? \"Saved\" : \"Could not save\"); }).catch(function () {}); });\n  $(\"clearLog\").addEventListener(\"click\", function () { if (confirm(\"Delete the whole request log?\")) api(\"logs/clear\", {}).then(function () { toast(\"Log cleared\"); }).catch(function () {}); });\n  $(\"apiBase\").textContent = location.origin;\n\n  // ---------- copy ----------\n  document.addEventListener(\"click\", function (e) {\n    var b = e.target.closest(\"[data-copy]\"); if (!b) return;\n    var t = $(b.getAttribute(\"data-copy\")).textContent;\n    (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(function () { toast(\"Copied\"); }, function () { prompt(\"Copy this:\", t); });\n  });\n\n  // Start: signed in already?\n  api(\"overview\").then(function () { showApp(); }).catch(function () {});\n})();\n</script>\n</body>\n</html>\n";
+const tries = new Map();
+function page(html, status = 200, extra) {
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+      ...(extra || {}),
+    },
+  });
+}
+const aj = (body, status = 200, extra) => json(body, status, { "Cache-Control": "no-store", ...(extra || {}) });
+async function sessionOk(request) {
+  const c = (request.headers.get("Cookie") || "").match(/(?:^|;\s*)cd_admin=([^;]+)/);
+  if (!c) return false;
+  const [exp, sig] = decodeURIComponent(c[1]).split(".");
+  if (!exp || !sig || Number(exp) < Date.now()) return false;
+  return sameText(await hmac("admin:" + E.ADMIN_PASSWORD, exp), sig);
+}
+const randomKey = (n) => {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const b = crypto.getRandomValues(new Uint8Array(n));
+  return [...b].map((x) => abc[x % abc.length]).join("");
+};
+
+async function admin(request, url, route) {
+  if (!E.ADMIN_PASSWORD) return page(setupPage("password"), 200);
+  if (route === "/admin" && request.method === "GET") return page(ADMIN_HTML);
+
+  const ip = request.headers.get("CF-Connecting-IP") || "0";
+  if (route === "/admin/login" && request.method === "POST") {
+    const t = tries.get(ip) || { n: 0, at: Date.now() };
+    if (Date.now() - t.at > 15 * 60000) { t.n = 0; t.at = Date.now(); }
+    if (t.n >= 8) return aj({ ok: false, error: "Too many wrong tries. Wait 15 minutes." }, 429);
+    let body = {};
+    try { body = await request.json(); } catch (e) {}
+    if (!sameText(String(body.password || ""), E.ADMIN_PASSWORD)) {
+      t.n++; tries.set(ip, t);
+      return aj({ ok: false, error: "Wrong password" }, 401);
+    }
+    tries.delete(ip);
+    const exp = String(Date.now() + 7 * 864e5);
+    const cookie = "cd_admin=" + enc(exp + "." + (await hmac("admin:" + E.ADMIN_PASSWORD, exp))) + "; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=604800";
+    return aj({ ok: true }, 200, { "Set-Cookie": cookie });
+  }
+  if (route === "/admin/logout" && request.method === "POST") {
+    return aj({ ok: true }, 200, { "Set-Cookie": "cd_admin=; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });
+  }
+  if (!route.startsWith("/admin/api/")) return aj({ ok: false, error: "Not found" }, 404);
+  if (request.headers.get("X-Admin") !== "1" || !(await sessionOk(request))) return aj({ ok: false, error: "login" }, 401);
+  if (!DB) return aj({ ok: false, needDb: true, error: "No database. Add the D1 binding named DB." }, 200);
+  await schema();
+  await loadSettings(true);
+  let body = {};
+  if (request.method === "POST") { try { body = await request.json(); } catch (e) {} }
+  const name = route.slice("/admin/api/".length);
+  try {
+    const fn = ADMIN_API[name];
+    if (!fn) return aj({ ok: false, error: "Not found" }, 404);
+    return aj(await fn(body, url.searchParams, request));
+  } catch (e) {
+    return aj({ ok: false, error: String((e && e.message) || e) }, 500);
+  }
+}
+
+async function bumpVersion() {
+  await DB.prepare("INSERT INTO settings (k, v) VALUES ('ver', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(String(Date.now())).run();
+}
+const keyView = (k, use) => ({
+  id: k.id, key: k.key, name: k.name, created: k.created, expires: k.expires || 0, enabled: !!k.enabled,
+  origins: k.origins || "", rate: k.rate || 0,
+  today: (use[k.id] && use[k.id].today) || 0, total: (use[k.id] && use[k.id].total) || 0, last: (use[k.id] && use[k.id].last) || 0,
+  state: !k.enabled ? "off" : k.expires && k.expires < Date.now() ? "expired" : "active",
+});
+
+const ADMIN_API = {
+  async overview() {
+    const now = Date.now();
+    const today = dayOf(now);
+    // The log keeps 3 days.
+    await DB.prepare("DELETE FROM logs WHERE at < ?").bind(now - 3 * 864e5).run();
+    const days = Array.from({ length: 14 }, (_, i) => dayOf(now - (13 - i) * 864e5));
+    const [d, k, routes, countries, last] = await DB.batch([
+      DB.prepare("SELECT day, SUM(n) AS n, SUM(err) AS err FROM daily WHERE day >= ? GROUP BY day").bind(days[0]),
+      DB.prepare("SELECT enabled, expires FROM keys"),
+      DB.prepare("SELECT route, COUNT(*) AS n FROM logs WHERE at >= ? GROUP BY route ORDER BY n DESC LIMIT 10").bind(now - 864e5),
+      DB.prepare("SELECT country, COUNT(*) AS n FROM logs WHERE at >= ? AND country != '' GROUP BY country ORDER BY n DESC LIMIT 8").bind(now - 864e5),
+      DB.prepare("SELECT COUNT(*) AS n, AVG(ms) AS ms FROM logs WHERE at >= ?").bind(now - 3600000),
+    ]);
+    const byDay = Object.fromEntries((d.results || []).map((r) => [r.day, r]));
+    const ks = k.results || [];
+    return {
+      ok: true,
+      today: { n: (byDay[today] && byDay[today].n) || 0, err: (byDay[today] && byDay[today].err) || 0 },
+      lastHour: { n: (last.results[0] && last.results[0].n) || 0, ms: Math.round((last.results[0] && last.results[0].ms) || 0) },
+      keys: { active: ks.filter((x) => x.enabled && !(x.expires && x.expires < now)).length, expired: ks.filter((x) => x.expires && x.expires < now).length, off: ks.filter((x) => !x.enabled).length, all: ks.length },
+      days: days.map((x) => ({ day: x, n: (byDay[x] && byDay[x].n) || 0, err: (byDay[x] && byDay[x].err) || 0 })),
+      routes: routes.results || [],
+      countries: countries.results || [],
+      settings: SET,
+    };
+  },
+
+  async keys() {
+    const now = Date.now();
+    const [k, t, a, l] = await DB.batch([
+      DB.prepare("SELECT * FROM keys ORDER BY created DESC"),
+      DB.prepare("SELECT kid, n FROM daily WHERE day = ?").bind(dayOf(now)),
+      DB.prepare("SELECT kid, SUM(n) AS n FROM daily GROUP BY kid"),
+      DB.prepare("SELECT kid, MAX(at) AS at FROM logs GROUP BY kid"),
+    ]);
+    const use = {};
+    for (const r of t.results || []) (use[r.kid] = use[r.kid] || {}).today = r.n;
+    for (const r of a.results || []) (use[r.kid] = use[r.kid] || {}).total = r.n;
+    for (const r of l.results || []) (use[r.kid] = use[r.kid] || {}).last = r.at;
+    return { ok: true, keys: (k.results || []).map((x) => keyView(x, use)), open: use.open || {} };
+  },
+
+  async "keys/create"(b) {
+    const name = String(b.name || "").trim().slice(0, 60);
+    if (!name) return { ok: false, error: "Give the key a name" };
+    const days = Math.max(0, Math.min(36500, Number(b.days) || 0));
+    const row = {
+      id: randomKey(10), key: "cd_" + randomKey(32), name, created: Date.now(), expires: days ? Date.now() + days * 864e5 : 0,
+      enabled: 1, origins: cleanOrigins(b.origins), rate: Math.max(0, Math.min(100000, Number(b.rate) || 0)),
+    };
+    await DB.prepare("INSERT INTO keys (id, key, name, created, expires, enabled, origins, rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(row.id, row.key, row.name, row.created, row.expires, row.enabled, row.origins, row.rate).run();
+    return { ok: true, key: keyView(row, {}) };
+  },
+
+  async "keys/update"(b) {
+    const k = await DB.prepare("SELECT * FROM keys WHERE id = ?").bind(String(b.id || "")).first();
+    if (!k) return { ok: false, error: "Key not found" };
+    let expires = k.expires || 0;
+    if (b.never) expires = 0;
+    if (Number(b.addDays) > 0) expires = Math.max(Date.now(), expires || Date.now()) + Math.min(36500, Number(b.addDays)) * 864e5;
+    if (b.setDays !== undefined && b.setDays !== null && b.setDays !== "") expires = Number(b.setDays) > 0 ? Date.now() + Math.min(36500, Number(b.setDays)) * 864e5 : 0;
+    const enabled = b.enabled === undefined ? k.enabled : b.enabled ? 1 : 0;
+    const name = b.name !== undefined ? String(b.name).trim().slice(0, 60) || k.name : k.name;
+    const origins = b.origins !== undefined ? cleanOrigins(b.origins) : k.origins;
+    const rate = b.rate !== undefined ? Math.max(0, Math.min(100000, Number(b.rate) || 0)) : k.rate;
+    let key = k.key;
+    if (b.newKey) key = "cd_" + randomKey(32);
+    await DB.prepare("UPDATE keys SET name = ?, expires = ?, enabled = ?, origins = ?, rate = ?, key = ? WHERE id = ?").bind(name, expires, enabled, origins, rate, key, k.id).run();
+    keyMem.clear();
+    return { ok: true };
+  },
+
+  async "keys/delete"(b) {
+    await DB.prepare("DELETE FROM keys WHERE id = ?").bind(String(b.id || "")).run();
+    keyMem.clear();
+    return { ok: true };
+  },
+
+  async logs(b, q) {
+    const after = Number(q.get("after")) || 0;
+    const kid = q.get("kid") || "";
+    const st = q.get("status") || "";
+    let sql = "SELECT logs.*, keys.name AS kname FROM logs LEFT JOIN keys ON keys.id = logs.kid WHERE logs.id > ?";
+    const args = [after];
+    if (kid) { sql += " AND logs.kid = ?"; args.push(kid); }
+    if (st === "err") sql += " AND logs.status >= 400";
+    sql += " ORDER BY logs.id DESC LIMIT 80";
+    const { results } = await DB.prepare(sql).bind(...args).all();
+    return { ok: true, logs: results || [] };
+  },
+
+  async servers() {
+    const time = async (id, name, fn) => {
+      const t = Date.now();
+      let ok = false, note = "";
+      try { const r = await within(fn(), 15000, null); ok = !!(r && r.ok); note = (r && r.note) || (ok ? "" : "No answer"); } catch (e) { note = "Error"; }
+      if (!ok) { const why = [...LAST.entries()].filter(([h]) => HOSTS_OF[id].some((x) => h.includes(x))).map(([h, w]) => h + ": " + w); if (why.length) note = why.join(", "); }
+      return { id, name, ok, ms: Date.now() - t, note, switchedOff: off(id) };
+    };
+    const results = await Promise.all([
+      Promise.resolve({ id: "s1", name: "Cinedor 1 (MovieBox)", ok: true, byApp: true, ms: 0, note: "Asked by your app, not by this API", switchedOff: off("s1") }),
+      time("s2", "Cinedor 2", async () => { const j = await getJson(E.S2_URL + "/list?page=1", 12000); return { ok: !!(j && (j.items || []).length), note: j ? (j.maxPage || 0) + " pages" : "" }; }),
+      time("s3", "Cinedor 3", async () => { const j = await bdFetch("per_page=1&_fields=id"); return { ok: Array.isArray(j), note: bdWorking.replace(/^https:\/\//, "") }; }),
+      time("s4", "Cinedor 4 (MovieNestBD)", async () => { const j = await getJson(E.S4_URL + "/home?page=1", 12000); return { ok: !!(j && (j.items || []).length), note: j ? (j.items || []).length + " on first page" : "" }; }),
+      time("rt", "Embed server", async () => { const h = await getText(RT_BASE + "/categories/bengali", 12000); return { ok: !!(h && h.includes("__next_f")), note: "" }; }),
+      time("tv", "Live TV lists", async () => { const t = await getText(E.TV_BASE + "tv_channels.m3u", 10000); if (t && t.includes("#EXTINF")) return { ok: true, note: "Own lists" }; const f = await getText(TV_FALLBACK[0][0], 10000); return { ok: !!(f && f.includes("#EXTINF")), note: f ? "Backup lists (iptv-org)" : "" }; }),
+      Promise.resolve({ id: "al", name: "AniList (anime check)", ok: true, byApp: true, ms: 0, note: "Asked by your app, not by this API", switchedOff: false }),
+    ]);
+    return { ok: true, servers: results };
+  },
+
+  async settings(b) {
+    const allowed = ["require_key", "require_token", "api_off", "rate"].concat(SERVERS.map(([id]) => "off_" + id));
+    const stmts = [];
+    for (const [k, v] of Object.entries(b || {})) {
+      if (!allowed.includes(k)) continue;
+      const val = k === "rate" ? String(Math.max(1, Math.min(100000, Number(v) || 120))) : v ? "1" : "0";
+      stmts.push(DB.prepare("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(k, val));
+    }
+    if (stmts.length) await DB.batch(stmts);
+    await bumpVersion();
+    await loadSettings(true);
+    return { ok: true, settings: SET };
+  },
+
+  async try(b, q) {
+    const path = String(q.get("path") || "/home");
+    const u = new URL("https://x" + (path.startsWith("/") ? path : "/" + path));
+    const fn = ROUTES[u.pathname];
+    if (!fn) return { ok: false, error: "Unknown route" };
+    const t = Date.now();
+    const body = await fn(u.searchParams);
+    return { ok: true, ms: Date.now() - t, body };
+  },
+
+  async "logs/clear"() {
+    await DB.batch([DB.prepare("DELETE FROM logs"), DB.prepare("DELETE FROM daily")]);
+    return { ok: true };
+  },
+};
+const cleanOrigins = (v) => String(v || "").split(/[\s,]+/).map((x) => x.trim().replace(/\/+$/, "")).filter((x) => /^https?:\/\/[^/]+$/.test(x)).slice(0, 20).join(",");
+
+function setupPage() {
+  return "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Cinedor API setup</title>" +
+    "<body style='margin:0;background:#0b0b0d;color:#f2f2f3;font:16px/1.5 system-ui,sans-serif;padding:24px'>" +
+    "<div style='max-width:520px;margin:auto;background:#17171b;border-radius:16px;padding:24px'><h1 style='font-size:20px;margin:0 0 8px'>One step left</h1>" +
+    "<p style='color:#a3a3ab'>Add a password for this control panel in Cloudflare:</p><ol style='padding-left:20px'>" +
+    "<li>This Worker &rarr; <b>Settings</b> &rarr; <b>Variables and Secrets</b> &rarr; <b>Add</b></li>" +
+    "<li>Type: <b>Secret</b>, Name: <b>ADMIN_PASSWORD</b>, Value: your password</li><li><b>Deploy</b>, then open this page again.</li></ol></div></body>";
+}
+
+// ====================================================================================
+// Helpers
+// ====================================================================================
+// MovieBox and AniList refuse Cloudflare's servers, so this API never asks them.
+// Answers carry an "app" part instead: what the app should ask them itself.
+const BY_APP = true;
+// Plain, honest name for this API in every request it sends.
+const UA = { "User-Agent": "CinedorAPI/2.0" };
+// The last problem with each host, shown on the Servers page.
+const LAST = new Map();
+const hostKey = (u) => (String(u).match(/^https?:\/\/([^/]+)/) || [])[1] || String(u);
+function note(u, why) { if (why) LAST.set(hostKey(u), why); else LAST.delete(hostKey(u)); }
+async function getJson(url, ms = 15000, init) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { ...(init || {}), headers: { ...UA, ...((init && init.headers) || {}) }, signal: ctl.signal });
+    note(url, r.ok ? "" : "HTTP " + r.status);
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) {
+    note(url, e && e.name === "AbortError" ? "Timed out" : "Could not connect");
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+async function getText(url, ms = 15000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal, headers: { ...UA, Accept: "text/html,*/*" } });
+    note(url, r.ok ? "" : "HTTP " + r.status);
+    return r.ok ? await r.text() : null;
+  } catch (e) {
+    note(url, e && e.name === "AbortError" ? "Timed out" : "Could not connect");
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+// Memory cache inside this Worker (a few minutes; empty answers are not kept).
+const mem = new Map();
+async function cached(key, minutes, fn) {
+  const hit = mem.get(key);
+  if (hit && Date.now() - hit.at < minutes * 60000) return hit.value;
+  const p = Promise.resolve().then(fn).catch(() => null);
+  mem.set(key, { at: Date.now(), value: p });
+  const value = await p;
+  if (value == null || (Array.isArray(value) && !value.length)) { mem.delete(key); return value; }
+  mem.set(key, { at: Date.now(), value });
+  if (mem.size > 800) for (const k of [...mem.keys()].slice(0, 200)) mem.delete(k);
+  return value;
+}
+const within = (p, ms, fallback = null) => Promise.race([p, new Promise((ok) => setTimeout(() => ok(fallback), ms))]);
+
+// ---------- names ----------
+const LANG_WORDS = [
+  ["Bangla", /\b(bangla|bengali)\b/i], ["Hindi", /\bhindi\b/i], ["Tamil", /\btamil\b/i],
+  ["Telugu", /\btelugu\b/i], ["English", /\benglish\b/i], ["Korean", /\bkorean\b/i],
+];
+const ENT = { amp: "&", quot: '"', apos: "'", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", ndash: "–", mdash: "—", hellip: "…", nbsp: " ", "#039": "'" };
+const unEntity = (t) => String(t || "").replace(/&(#\d+|#x[0-9a-f]+|[a-z]+);/gi, (m, c) =>
+  c[0] === "#" ? String.fromCodePoint(c[1].toLowerCase() === "x" ? parseInt(c.slice(2), 16) : Number(c.slice(1))) : ENT[c.toLowerCase()] || m);
+function cleanName(t) {
+  return unEntity(t)
+    .replace(/\[[^\]]*\]|\{[^}]*\}/g, " ")
+    .replace(/[\s–-]+(hindi|bangla|tamil|telugu|english)\s+not\s+available\b/gi, " ")
+    .replace(/\b(org\s+)?(bangla|bengali|hindi|tamil|telugu|english|korean)\s+(dubbed|dub)\b.*$/i, " ")
+    .replace(/\((19|20)\d{2}\)/g, " ")
+    .replace(/\b(full\s*hd|hdtc|hdts|hdcam|hdrip|web-?dl|web-?rip|bluray|brrip|dvdrip|hevc|x26[45]|10bit|1080p|720p|480p|4k|uhd|org|dual audio|multi audio|esub|a special look|best quality.*|new)\b/gi, " ")
+    .replace(/\[[^\]]*$/, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .replace(/[\s,&+|:–-]+$/, "")
+    .replace(/(\S)\s+(bangla|bengali|hindi|english|tamil|telugu)$/i, "$1")
+    .replace(/[\s,&+|:–-]+$/, "");
+}
+const yearOf = (t) => { const m = String(t || "").match(/\b(19|20)\d{2}\b/); return m ? m[0] : ""; };
+const seasonOf = (t) => { const m = String(t || "").match(/\bS(?:eason)?\s?0*(\d{1,2})\b/i); return m ? Number(m[1]) : 0; };
+const langOf = (t) => { for (const [n, re] of LANG_WORDS) if (re.test(t)) return n; return ""; };
+const isDub = (t) => /dubbed|\bdub\b|dual audio/i.test(t);
+const keyOf = (t) => String(t || "").toLowerCase()
+  .replace(/\[[^\]]*\]|\([^)]*\)/g, " ")
+  .replace(/\b(19|20)\d{2}\b/g, " ")
+  .replace(/[^a-z0-9ঀ-৿]+/g, " ")
+  .trim();
+const matchKey = (it) => keyOf(cleanName(it.title)) + "|" + (it.year || "") + "|" + seasonOf(it.title);
+const nameKey = (it) => keyOf(cleanName(String(it.name || it.title || "").replace(/\bS(?:eason)?\s?\d{1,2}\b/gi, "")));
+const noSeason = (t) => String(t || "").replace(/\s*\b(S(?:eason)?\s?\d{1,2}|Season\s*\d+)\b.*$/i, "").trim();
+const seasonWanted = (it) => seasonOf(it.title || "") || seasonOf(it.name || "") || Number((String(it.path || it.id || "").match(/-s(\d{1,2})$/) || [])[1]) || 0;
+const isShow = (t) => /\bWWE\b|smackdown|night raw\b|\bAEW\b|wrestlemania|royal rumble/i.test(String(t || ""));
+const GOOGLE_THUMB = /encrypted-tbn|gstatic\.com\/images/i;
+const byNewest = (list) => list.map((it, i) => [it, i]).sort((a, b) => (Number(b[0].year) || 0) - (Number(a[0].year) || 0) || a[1] - b[1]).map((x) => x[0]);
+
+// ====================================================================================
+// 18+ rules
+// ====================================================================================
+const ADULT_WORDS = /\b(18\+|adults?|sex|sexy|sexual|bdsm|fetish|milf|nsfw|jav|r-?18|softcore|hardcore|lust|hentai|ecchi|xxx|porn\w*|erotic\w*|short\s*films?|uncut|hot\s+(web|short)|ullu|kooku|primeplay|xprime|hunters|rabbit\s+movies|bindastimes|nueflicks|nuefliks|besharams|fugi|moodx|navarasa)\b/i;
+const ADULT_POSTER = /hentai|\.xxx\b|porn|xvideo|xnxx/i;
+// Never given out at all.
+const NEVER = /hentai|\.xxx\b|porn|xvideo|xnxx|\bjav\b|loli|shota/i;
+// Never among 18+ titles: force, or anyone who may be under 18.
+const NOT_OK = /\brap(e|ed|ist)\b|forced|\bforce\b|abuse|drugged|sleeping|\bteen|\byoung|school|student|college|campus|innocent|virgin|\bstep|sister|brother|daughter|\bniece|\bminor|\bkid|\bchild|\bbaby|\blittle\b|\bpetite\b|incest|family|teacher|tutor|schoolgirl/i;
+// Never among 18+ titles: drawn or animated.
+const DRAWN = /animation|anime|\bova\b|\bona\b|hentai|cartoon|3d\s*cg|\bcg\b|manga|doujin/i;
+const DRAWN_HOST = /myanimelist|wikia|nocookie|hentai|doujin|animeoshi|pmgstatic|anilist|kitsu|anidb/i;
+const LIVE_HOST = /xprimehub|themoviedb|tmdb\.org|atrangii|ullu|kooku|primeplay|rogmovies|maza18|imageflix/i;
+const JAPANESE = /tsu|\bshi|chi\b|ryo|kyo|\b(no|wa|ga|wo|ni|de|to|ka)\b|(zuma|suke|hime|chan|kun|sama|sensei|onee|nii)\b/i;
+const hostOf = (u) => (String(u || "").match(/^https?:\/\/([^/]+)/i) || [])[1] || "";
+
+// Cinedor 4's own 18+ list (kept 6 hours).
+let adultIds = null, adultAt = 0, adultLoading = null;
+async function adultSet() {
+  if (adultIds && Date.now() - adultAt < 6 * 3600000) return adultIds;
+  if (adultLoading) return adultLoading;
+  const load = getJson(E.S4_URL + "/all?path=" + enc("/adult") + "&pages=20", 25000).then((j) => {
+    const ids = ((j && j.items) || []).map((x) => x.id || x.path).filter(Boolean);
+    if (ids.length) { adultIds = new Set(ids); adultAt = Date.now(); }
+    return adultIds || new Set();
+  });
+  adultLoading = within(load, adultIds ? 1500 : 9000, adultIds || new Set()).finally(() => { adultLoading = null; });
+  return adultLoading;
+}
+const isAdult = (it) => ADULT_WORDS.test(it.title || "") || ADULT_POSTER.test(it.poster || "") || (it.src === "s4" && !!adultIds && adultIds.has(it.id));
+const never = (it) => NEVER.test((it.title || "") + " " + (it.poster || "") + " " + (it.path || ""));
+function clean(list) {
+  return (list || []).filter((it) => it && !never(it)).map((it) => (isAdult(it) ? { ...it, adult: true } : it))
+    .filter((it) => !it.adult || (!NOT_OK.test((it.title || "") + " " + (it.path || "")) && !DRAWN.test((it.title || "") + " " + (it.path || "") + " " + (it.poster || ""))));
+}
+
+// ---------- AniList: is it really anime? ----------
+const alMemo = new Map();
+const alKey = (t) => keyOf(cleanName(String(t || "").replace(/\bS(?:eason)?\s?\d{1,2}\b/gi, "")));
+// When AniList refuses this Worker (403/429), it is not asked again for an hour.
+let alPauseUntil = 0;
+async function alVerdicts(items) {
+  // AniList is asked by the app itself, never by this API.
+  if (BY_APP) return { failed: true };
+  if (alPauseUntil > Date.now()) return { failed: true };
+  const ask = [...new Set(items.map((it) => alKey(it.name || it.title)).filter((k) => k && !alMemo.has(k)))].slice(0, 60);
+  const names = {};
+  items.forEach((it) => { const k = alKey(it.name || it.title); if (!names[k]) names[k] = cleanName(String(it.name || it.title).replace(/\bS(?:eason)?\s?\d{1,2}\b/gi, "")); });
+  let failed = false;
+  const parts = [];
+  for (let i = 0; i < ask.length; i += 20) parts.push(ask.slice(i, i + 20));
+  await Promise.all(parts.map(async (part) => {
+    const q = "{" + part.map((k, j) => "a" + j + ":Page(perPage:3){media(search:" + JSON.stringify(names[k]) + ",type:ANIME){title{romaji english} synonyms}}").join(" ") + "}";
+    const j = await getJson(AL_URL, 8000, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ query: q }) });
+    if (!j || !j.data) { failed = true; if (/HTTP (403|429)/.test(LAST.get("graphql.anilist.co") || "")) alPauseUntil = Date.now() + 3600000; return; }
+    part.forEach((k, j2) => {
+      const media = ((j.data["a" + j2] || {}).media) || [];
+      alMemo.set(k, media.some((m) => [m.title && m.title.english, m.title && m.title.romaji].concat(m.synonyms || []).filter(Boolean)
+        .map((x) => keyOf(x)).some((x) => x.length >= 3 && (x === k || (k.length >= 5 && x.includes(k)) || (x.length >= 6 && k.includes(x))))));
+    });
+  }));
+  if (alMemo.size > 5000) for (const k of [...alMemo.keys()].slice(0, 1000)) alMemo.delete(k);
+  return { failed: failed || ask.length >= 60 };
+}
+// strict: when AniList can't be asked, titles not checked before are left out
+// (for Cinedor 4's anime list, which also holds Western cartoons).
+// Cartoons that Cinedor 4 files as anime (used when AniList can't be asked).
+const CARTOON = /motu patlu|chhota bheem|oggy|tom and jerry|doraemon\b.*hindi|the animation\b|pixar|disney|dreamworks|cartoon|peppa|paw patrol|minions|kung fu panda|spongebob|ninja hattori.*hindi/i;
+async function onlyAnime(items, strict) {
+  const { failed } = await alVerdicts(items);
+  return items.filter((it) => { const k = alKey(it.name || it.title); return alMemo.has(k) ? alMemo.get(k) : (failed && !strict) || !k; });
+}
+async function noAnimation(items) {
+  const left = items.filter((it) => {
+    const t = (it.title || "") + " " + (it.path || "");
+    return !NOT_OK.test(t) && !DRAWN.test(t + " " + (it.poster || "")) && !DRAWN_HOST.test(hostOf(it.poster)) && !JAPANESE.test(it.name || it.title || "");
+  });
+  await alVerdicts(left);
+  return left.filter((it) => {
+    const k = alKey(it.name || it.title);
+    if (k && alMemo.has(k)) return alMemo.get(k) === false;
+    return LIVE_HOST.test(hostOf(it.poster));
+  });
+}
+
+// ====================================================================================
+// Cinedor 2
+// ====================================================================================
+function fromS2(x) {
+  const p = String(x.path || "");
+  const kind = /^\/anime\//.test(p) ? "anime" : /^\/(series|drama)\//.test(p) ? "series" : "movie";
+  return {
+    src: "s2", id: p, path: p, title: x.title || "", name: cleanName(x.title) || x.title || "", year: yearOf(x.title),
+    poster: x.poster || "", kind: kind !== "anime" && (/\bS\d{1,2}\b|season/i.test(x.title) || isShow(x.title)) ? "series" : kind,
+    lang: langOf(x.title), dub: isDub(x.title),
+  };
+}
+const s2Home = () => off("s2") ? Promise.resolve([]) : cached("s2home", 15, async () => ((await getJson(E.S2_URL + "/home")) || {}).items?.map(fromS2) || []).then(clean);
+async function s2List(page) {
+  if (off("s2")) return { items: [], maxPage: 0 };
+  const r = await cached("s2list" + page, 15, async () => {
+    const j = await getJson(E.S2_URL + "/list?page=" + page);
+    return j ? { items: (j.items || []).map(fromS2), maxPage: j.maxPage || 0 } : null;
+  });
+  return r ? { items: clean(r.items), maxPage: r.maxPage } : { items: [], maxPage: 0 };
+}
+const s2Search = (q) => off("s2") ? Promise.resolve([]) : cached("s2q" + q, 10, async () => ((await getJson(E.S2_URL + "/search?q=" + enc(q))) || {}).items?.map(fromS2) || []).then(clean);
+const s2Detail = (path) => off("s2") ? Promise.resolve(null) : cached("s2d" + path, 20, () => getJson(E.S2_URL + "/detail?path=" + enc(path), 25000));
+async function s2Qualities(path, se, ep) {
+  if (off("s2")) return [];
+  const j = await getJson(E.S2_URL + "/qualities?path=" + enc(path) + (ep ? "&season=" + se + "&ep=" + ep : ""), 20000);
+  return (j && j.streams) || [];
+}
+
+// ====================================================================================
+// Cinedor 4 (MovieNestBD): list and info here; its videos open in the app.
+// ====================================================================================
+function fromS4(x) {
+  const sm = String(x.path || x.id || "").match(/-s(\d{1,2})$/);
+  const t0 = x.title || "";
+  const t = sm && !seasonOf(t0) && (x.type === "series" || x.type === "tv" || x.type === "anime") ? t0 + " S" + sm[1].padStart(2, "0") : t0;
+  return {
+    src: "s4", id: x.id || x.path, path: x.path || x.id, title: t, name: cleanName(t) || t, year: x.year || yearOf(t),
+    poster: x.poster || "", kind: x.type === "series" || x.type === "tv" || isShow(t) ? "series" : x.type === "anime" ? "anime" : "movie",
+    lang: langOf(t), dub: isDub(t),
+  };
+}
+async function s4List(path, page = 1) {
+  if (off("s4")) return { items: [], more: false };
+  await adultSet();
+  const r = await cached("s4" + path + page, 15, async () => {
+    const j = await getJson(E.S4_URL + (path === "/home" ? "/home?page=" + page : "/list?path=" + enc(path) + "&page=" + page), 20000);
+    return j ? { items: (j.items || []).map(fromS4), more: !!j.hasMore } : null;
+  });
+  return r ? { items: clean(r.items), more: r.more } : { items: [], more: false };
+}
+async function s4Search(q) {
+  if (off("s4")) return [];
+  await adultSet();
+  return cached("s4q" + q, 10, async () => ((await getJson(E.S4_URL + "/search?q=" + enc(q), 20000)) || {}).items?.map(fromS4) || []).then(clean);
+}
+const s4Detail = (path) => off("s4") ? Promise.resolve(null) : cached("s4d" + path, 20, () => getJson(E.S4_URL + "/detail?path=" + enc(path), 25000));
+
+// ====================================================================================
+// Cinedor 1 (MovieBox): catalog and info here; its videos are fetched by the app itself.
+// ====================================================================================
+let mbHost = MB_HOSTS[0];
+let mbBearer = "";
+// When MovieBox refuses this Worker (429/403 on every address), it is not asked again for 10 minutes,
+// so lists don't wait for it. The app still asks MovieBox itself.
+let mbPauseUntil = 0;
+async function mbFetch(path, body) {
+  // MovieBox is asked by the app itself, never by this API.
+  if (BY_APP) return null;
+  if (mbPauseUntil > Date.now()) return null;
+  let refused = 0;
+  for (const h of [mbHost].concat(MB_HOSTS.filter((x) => x !== mbHost))) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const headers = { ...UA, Accept: "application/json" };
+      if (body) headers["Content-Type"] = "application/json";
+      if (mbBearer) headers.Authorization = "Bearer " + mbBearer;
+      const r = await fetch(h + path, { method: body ? "POST" : "GET", headers, body: body ? JSON.stringify(body) : undefined, signal: ctl.signal });
+      const xu = r.headers.get("x-user");
+      if (xu) { try { const tok = JSON.parse(xu).token; if (tok) mbBearer = tok; } catch (e) {} }
+      if (!r.ok) { note(h, "HTTP " + r.status); if (r.status === 429 || r.status === 403) refused++; continue; }
+      const j = await r.json();
+      if (j && j.code === 0) { mbHost = h; note(h, ""); return j.data || {}; }
+      note(h, "Answer code " + (j && j.code) + (j && j.message ? " (" + String(j.message).slice(0, 60) + ")" : ""));
+    } catch (e) {
+      note(h, e && e.name === "AbortError" ? "Timed out" : "Could not connect");
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  if (refused >= MB_HOSTS.length) mbPauseUntil = Date.now() + 600000;
+  return null;
+}
+async function mbSession() { if (!mbBearer) await mbFetch("/wefeed-h5api-bff/subject/everyone-search"); }
+function fromMB(x) {
+  const t = x.title || "";
+  const genre = x.genre || "";
+  return {
+    src: "s1", id: String(x.subjectId || ""), path: x.detailPath || "", title: t, name: cleanName(t) || t,
+    year: String(x.releaseDate || "").slice(0, 4), poster: (x.cover && x.cover.url) || "",
+    kind: /anime/i.test(genre) ? "anime" : x.subjectType === 2 ? "series" : "movie",
+    lang: langOf(t) || "", dub: /\[(hindi|bengali|bangla|tamil|telugu)\]/i.test(t), rating: x.imdbRatingValue || "", genre,
+  };
+}
+const mbSafe = (it) => !ADULT_WORDS.test(it.title + " " + it.genre + " " + it.path);
+async function s1Home() {
+  if (off("s1")) return [];
+  const rows = await cached("s1home", 30, async () => {
+    const d = await mbFetch("/wefeed-h5api-bff/home?host=moviebox.ph");
+    if (!d) return null;
+    return (d.operatingList || [])
+      .filter((op) => op.type === "SUBJECTS_MOVIE" && (op.subjects || []).length && !ADULT_WORDS.test(op.title || ""))
+      .map((op) => ({ title: String(op.title || "").replace(/[^\p{L}\p{N}\s:&'-]/gu, "").trim(), items: op.subjects.map(fromMB).filter((i) => i.path && mbSafe(i)) }))
+      .filter((r) => r.items.length)
+      .filter((r, i, a) => a.findIndex((x) => x.title.toLowerCase() === r.title.toLowerCase()) === i);
+  });
+  return (rows || []).map((r) => ({ ...r, items: clean(r.items) }));
+}
+async function s1Genre(channelId, genre, sort, page) {
+  if (off("s1")) return { items: [], more: false };
+  const r = await cached("s1g" + channelId + genre + sort + page, 30, async () => {
+    await mbSession();
+    const d = await mbFetch("/wefeed-h5api-bff/subject/filter", { channelId, page, perPage: 24, sort, genre });
+    return d ? { items: (d.items || []).filter((x) => x.subjectType === 1 || x.subjectType === 2).map(fromMB).filter((i) => i.path && mbSafe(i)), more: !!(d.pager && d.pager.hasMore) } : null;
+  });
+  return r ? { items: clean(r.items), more: r.more } : { items: [], more: false };
+}
+async function s1Search(q) {
+  if (off("s1")) return [];
+  const l = await cached("s1q" + q, 10, async () => {
+    await mbSession();
+    const d = await mbFetch("/wefeed-h5api-bff/subject/search", { keyword: q, page: 1, perPage: 24, subjectType: 0 });
+    return ((d && d.items) || []).filter((x) => x.subjectType === 1 || x.subjectType === 2).map(fromMB).filter((i) => i.path && mbSafe(i));
+  });
+  const words = q.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 1);
+  return clean(l || []).filter((i) => { const n = (i.name || "").toLowerCase(); return words.every((w) => n.includes(w)); });
+}
+async function s1Detail(path) {
+  if (off("s1")) return null;
+  return cached("s1d" + path, 30, async () => {
+    await mbSession();
+    const d = await mbFetch("/wefeed-h5api-bff/detail?detailPath=" + enc(path));
+    if (!d || !d.subject) return null;
+    const it = fromMB(d.subject);
+    if (!mbSafe(it)) return null;
+    const cast = (d.stars || []).filter((x) => x && x.name).slice(0, 14).map((x) => ({ name: x.name, role: x.character || "", photo: (x.avatarUrl || "").replace(/^http:/, "https:") }));
+    const dubs = (d.subject.dubs || []).map((x) => x && x.lanName).filter(Boolean);
+    const subs = String(d.subject.subtitles || "").split(",").map((x) => x.trim()).filter(Boolean);
+    const seasons = ((d.resource && d.resource.seasons) || []).filter((x) => x.se > 0).map((x) => ({ season: x.se, episodes: x.maxEp || 0 }));
+    return { item: it, synopsis: d.subject.description || "", country: d.subject.countryName || "", genre: d.subject.genre || "", cast, dubs, subs, seasons };
+  });
+}
+
+// ====================================================================================
+// Cinedor 3 (bdhdmusic23): direct files, download only.
+// ====================================================================================
+const BD_FIELDS = "id,slug,title,date,categories,content";
+let bdWorking = "";
+async function bdFetch(query) {
+  for (const b of [bdWorking].concat(BD_HOSTS).filter((b, i, a) => b && a.indexOf(b) === i)) {
+    const j = await getJson(b + "/wp-json/wp/v2/posts?" + query, 15000);
+    if (Array.isArray(j)) { bdWorking = b; return j; }
+  }
+  return null;
+}
+const stripTags = (h) => unEntity(String(h || "").replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+function bdRead(o) {
+  const raw = stripTags((o.title && o.title.rendered) || "");
+  if (!raw || /zip/i.test(raw)) return null;
+  if ((o.categories || []).some((c) => c === 7 || c === 8 || c === 2163) || ADULT_WORDS.test(raw)) return null;
+  const html = (o.content && o.content.rendered) || "";
+  const m = raw.match(/^(.*?)[\s(\[]*\b((?:19|20)\d\d)\b/);
+  const name = ((m && m[1]) || raw.replace(/\b(full\s+)?(movie|web\s*series|\d{3,4}p|web-?dl|org|1\s*click|download)\b.*$/i, "")).replace(/[\s\-–:|([]+$/, "").trim() || raw;
+  const dubM = raw.match(/\b(hindi|bengali|bangla|tamil|telugu|english)\s+dubbed\b/i);
+  const lang = dubM ? (/beng|bangla/i.test(dubM[1]) ? "Bangla" : dubM[1][0].toUpperCase() + dubM[1].slice(1).toLowerCase()) : langOf(raw);
+  const files = [];
+  let quality = "HD", size = "";
+  for (const hm of html.matchAll(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi)) {
+    const inner = hm[1];
+    const text = stripTags(inner);
+    const links = [...inner.matchAll(/<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/gi)].map((x) => unEntity(x[1]));
+    if (!links.length) {
+      if (/download link/i.test(text)) {
+        const q = (text.match(/\b(2160p|4k|1080p|720p|480p|360p)\b/i) || [])[1] || "HD";
+        quality = /4k/i.test(q) ? "2160p" : q.toLowerCase() === "hd" ? "HD" : q.toLowerCase();
+        size = ((text.split(q)[1] || text).match(/(\d+(?:\.\d+)?)\s*(gb|mb)/i) || []).slice(1, 3).join(" ").toUpperCase();
+      }
+      continue;
+    }
+    for (const u of links) {
+      const low = String(u || "").toLowerCase();
+      const isFile = low.startsWith("https://") && !low.includes(".zip") && (low.includes("instant.xdl.") || (/1\s*click/i.test(text) && !low.includes("new.xdl.")));
+      if (isFile && !files.some((f) => f.url === u)) files.push({ quality, size, url: u });
+    }
+  }
+  if (!files.length) return null;
+  const img = (html.match(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/i) || [])[1] || "";
+  return {
+    src: "s3", id: String(o.id), path: String(o.id), title: raw, name: cleanName(name) || name, year: m ? m[2] : "",
+    poster: img, kind: /\b(web\s*series|season|s\d{1,2}\b)/i.test(raw) ? "series" : "movie", lang, dub: !!dubM, files,
+  };
+}
+async function s3List(page = 1, extra = "") {
+  if (off("s3")) return [];
+  const l = await cached("s3l" + page + extra, 15, async () =>
+    ((await bdFetch("per_page=24&page=" + page + "&categories_exclude=7,8,2163&_fields=" + BD_FIELDS + extra)) || []).map(bdRead).filter(Boolean));
+  return clean(l || []);
+}
+const s3Search = (q) => (q ? s3List(1, "&search=" + enc(q)) : []);
+async function s3Detail(id) {
+  if (off("s3")) return null;
+  if (!/^\d+$/.test(id)) return null;
+  const j = await bdFetch("include=" + id + "&_fields=" + BD_FIELDS);
+  const it = j && j[0] ? bdRead(j[0]) : null;
+  return it && clean([it]).length ? it : null;
+}
+async function findOnS3(it) {
+  if (!it || !it.name) return null;
+  const name = keyOf(it.name);
+  const words = name.split(" ").filter((w) => w.length > 2).join(" ") || name;
+  const hits = await s3List(1, "&search=" + enc(words));
+  const same = (h) => (!h.year || !it.year || h.year === it.year) && seasonOf(h.title) === seasonOf(it.title || "");
+  const k = (h) => keyOf(h.name);
+  return hits.find((h) => same(h) && k(h) === name)
+    || hits.find((h) => same(h) && h.year && it.year && name.length >= 6 && k(h).length >= 6 && (name.endsWith(" " + k(h)) || k(h).endsWith(" " + name)))
+    || null;
+}
+
+// ====================================================================================
+// Embed server (rtally): web players, per episode. 18+ posts are never used.
+// ====================================================================================
+const RT_PLAYERS = [
+  ["vidaraUrl", "vidaraMultiUrl", (id) => "https://vidara.to/e/" + id],
+  ["streamoriginUrl", "streamoriginMultiUrl", (id) => "https://embedorigin.cc/e/" + id],
+  ["filemoonUrl", "multiLinksDl", (id) => "https://bysewihe.com/e/" + id],
+  ["abyssUrl", "abyssMultiUrl", (id) => "https://abyss.rtally.xyz/?v=" + id],
+  ["xUrl", "xMultiUrl", (id) => (/^https?:/.test(id) ? id : "https://play.ghostnet.click/e/" + id.replace(/^e\//, ""))],
+  ["lulustreamUrl", "lulustreamMultiUrl", (id) => "https://lulustream.com/e/" + id],
+  ["turboUrl", "turboMultiUrl", (id) => "https://turbonewvid.com/t/" + id],
+  ["vidhideUrl", "multiLinksSl", (id) => "https://vidhideplus.com/v/" + id],
+  ["streamwishUrl", "streamwishMultiUrl", (id) => "https://hglink.to/e/" + id],
+  ["vidmolyUrl", "vidmolyMultiUrl", (id) => "https://vidmoly.org/embed-" + id + ".html"],
+];
+const rtSlugs = (o, k) => ((o && o[k]) || []).map((x) => (x && x.slug && x.slug.current) || "").filter(Boolean);
+const rtTitles = (o, k) => ((o && o[k]) || []).map((x) => (x && x.title) || "").filter(Boolean);
+const rtAdult = (title, o) => /^18\+/.test(title) || ADULT_WORDS.test(title) ||
+  ((o && o.categories) || []).some((c) => c && c.slug && /adult/i.test(c.slug.current || "")) || ((o && o.genres) || []).some((g) => g && g.slug && /erotic/i.test(g.slug.current || ""));
+const rtIsSeries = (o) => rtSlugs(o, "type").includes("web-series") || rtTitles(o, "type").some((t) => /web series/i.test(t)) || /\bseason\s*\d/i.test(String(o.title || ""));
+function rtImg(ref, w = 500) {
+  const m = String(ref || "").trim().match(/^image-([a-f0-9]+)-(\d+x\d+)-([a-z0-9]+)$/);
+  return m ? "https://img.rtally.xyz/" + m[1] + "-" + m[2] + "." + m[3] + "?w=" + w + "&q=70&auto=format" : "";
+}
+const RT_SEASON = /[\s:–-]*\(?\s*season\s*(\d{1,2})(?:\s*[-–&]\s*(\d{1,2}))?\s*\)?.*$/i;
+function rtItem(o) {
+  const slug = (o.slug && o.slug.current) || o.slug || "";
+  const raw = String(o.title || "").trim();
+  if (!slug || !raw || rtAdult(raw, o)) return null;
+  const series = rtIsSeries(o);
+  const show = series ? raw.replace(RT_SEASON, "").trim() || raw : raw;
+  const langs = rtTitles(o, "language").join(" ");
+  const se = series ? Number((raw.match(/season\s*(\d{1,2})/i) || [])[1]) || 1 : 0;
+  const year = rtTitles(o, "year")[0] || "";
+  return {
+    src: "rt", id: slug, path: slug, title: series ? show + " S" + String(se).padStart(2, "0") + (year ? " (" + year + ")" : "") : raw + (year ? " (" + year + ")" : ""),
+    name: cleanName(show) || show, year, poster: rtImg(o.mainImage && o.mainImage.asset && o.mainImage.asset._ref),
+    kind: series || isShow(raw) ? "series" : rtSlugs(o, "genres").includes("animation") ? "anime" : "movie",
+    lang: langOf(langs) || langOf(slug.replace(/-/g, " ")), dub: /dubb/i.test(slug + " " + langs), rating: "", story: o.description || "",
+  };
+}
+function flight(h) {
+  let data = "";
+  for (const m of String(h || "").matchAll(/self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)/g)) { try { data += JSON.parse('"' + m[1] + '"'); } catch (e) {} }
+  return data;
+}
+function balanced(data, start) {
+  let depth = 0, inStr = false, k = start;
+  for (; k < data.length; k++) {
+    const ch = data[k];
+    if (inStr) { if (ch === "\\") k++; else if (ch === '"') inStr = false; continue; }
+    if (ch === '"') inStr = true; else if (ch === "[" || ch === "{") depth++; else if ((ch === "]" || ch === "}") && --depth === 0) break;
+  }
+  return k;
+}
+async function rtList(path, page = 1) {
+  if (off("rt")) return { items: [], pages: 0 };
+  const r = await cached("rtl" + path + page, 20, async () => {
+    const data = flight(await getText(RT_BASE + path + (page > 1 ? "?page=" + page : "")));
+    const i = data.indexOf('"posts":[');
+    if (i < 0) return null;
+    const k = balanced(data, i + 8);
+    let posts = [];
+    try { posts = JSON.parse(data.slice(i + 8, k + 1)); } catch (e) { return null; }
+    const tail = data.slice(k, k + 200);
+    const total = Number((tail.match(/"total":(\d+)/) || [])[1]) || 0;
+    const limit = Number((tail.match(/"limit":(\d+)/) || [])[1]) || 16;
+    return { posts: posts.filter((o) => o && o.hasAvailableLink !== false), pages: total ? Math.ceil(total / limit) : 0 };
+  });
+  if (!r) return { items: [], pages: 0 };
+  return { items: clean(r.posts.map(rtItem).filter(Boolean)), pages: r.pages };
+}
+async function rtPost(slug) {
+  if (off("rt")) return null;
+  return cached("rtp" + slug, 30, async () => {
+    const data = flight(await getText(RT_BASE + "/post/" + enc(slug)));
+    let i = data.indexOf('"post":{');
+    while (i >= 0) {
+      const j = i + 7;
+      const k = balanced(data, j);
+      try { const o = JSON.parse(data.slice(j, k + 1)); if (o.slug && o.slug.current === slug) return o; } catch (e) {}
+      i = data.indexOf('"post":{', k);
+    }
+    return null;
+  });
+}
+const rtIds = (v) => String(v || "").split(",").map((x) => x.trim());
+function rtLinks(o, ep) {
+  const out = [];
+  for (const [single, multi, url] of RT_PLAYERS) {
+    const id = ep > 0 ? rtIds(o[multi])[ep - 1] || (rtIds(o[multi]).filter(Boolean).length ? "" : ep === 1 ? String(o[single] || "") : "") : String(o[single] || "");
+    if (id && id !== "null") out.push(url(id.trim()));
+  }
+  return out.map((u, i) => ({ label: "Server " + (i + 1), type: "embed", url: u }));
+}
+function rtEpisodes(o) {
+  const counts = RT_PLAYERS.map(([, multi]) => rtIds(o[multi]).filter((x) => x && x !== "null").length).filter((n) => n > 0);
+  return counts.length ? Math.max(...counts) : 0;
+}
+function rtPlay(o) {
+  const series = rtIsSeries(o);
+  if (!series) return { episodes: [], links: rtLinks(o, 0) };
+  const n = Math.max(rtEpisodes(o), 1);
+  return { episodes: Array.from({ length: n }, (_, i) => ({ episode: i + 1, links: rtLinks(o, i + 1) })).filter((e) => e.links.length), links: [] };
+}
+async function rtFor(it) {
+  if (off("rt")) return null;
+  if (!it || !it.name) return null;
+  const series = it.kind !== "movie";
+  const se = seasonOf(it.title || "") || (series ? 1 : 0);
+  const base = noSeason(it.name) || it.name;
+  const name = keyOf(base);
+  const j = await cached("rts" + name, 30, () => getJson(RT_BASE + "/api/search?q=" + enc(base), 12000));
+  const found = ((j && j.results) || []).filter((h) => h && h.slug && !rtAdult(h.title || ""));
+  const ok = (h) => {
+    const t = String(h.title || "");
+    if (/series|tv|show/i.test(h.type || "") !== series) return false;
+    if (keyOf(noSeason(cleanName(t))) !== name) return false;
+    if (!series && it.year && h.year && String(h.year) !== String(it.year)) return false;
+    return !series || (seasonOf(t) || 1) === se;
+  };
+  for (const h of found.filter(ok).slice(0, 3)) {
+    const slug = typeof h.slug === "string" ? h.slug : h.slug.current;
+    const o = await rtPost(slug);
+    if (!o || rtAdult(String(o.title || ""), o)) continue;
+    const item = rtItem(o);
+    const play = rtPlay(o);
+    if (item && (play.links.length || play.episodes.length)) return { item, play };
+  }
+  return null;
+}
+
+// ====================================================================================
+// Merge and matching
+// ====================================================================================
+function merge(...lists) {
+  const out = new Map();
+  for (const list of lists) for (const it of list || []) {
+    const k = matchKey(it);
+    const have = out.get(k);
+    if (!have) { out.set(k, { ...it, also: [] }); continue; }
+    have.also.push({ src: it.src, id: it.id, path: it.path });
+    if ((!have.poster || GOOGLE_THUMB.test(have.poster)) && it.poster && !GOOGLE_THUMB.test(it.poster)) have.poster = it.poster;
+    if (!have.dub && it.dub) have.dub = true;
+    if (it.adult) have.adult = true;
+    if (!have.lang && it.lang) have.lang = it.lang;
+    if (!have.rating && it.rating) have.rating = it.rating;
+  }
+  return [...out.values()];
+}
+async function findOnS2(it) {
+  const base = noSeason(it.name || cleanName(it.title));
+  const found = await s2Search(base);
+  const k = matchKey(it);
+  const exact = found.find((h) => matchKey(h) === k);
+  if (exact) return exact;
+  const want = keyOf(base);
+  const same = found.filter((h) => keyOf(noSeason(h.name)) === want);
+  const series = it.kind !== "movie" || seasonWanted(it) > 0;
+  if (series) {
+    const shows = same.filter((h) => h.kind !== "movie" || seasonOf(h.title));
+    const se = seasonWanted(it);
+    return shows.find((h) => (seasonOf(h.title) || 1) === (se || 1)) || (se ? null : shows.sort((a, b) => (seasonOf(a.title) || 1) - (seasonOf(b.title) || 1))[0]) || null;
+  }
+  const y = Number(it.year) || 0;
+  return same.find((h) => h.kind === "movie" && (!y || !Number(h.year) || Math.abs(Number(h.year) - y) <= 1)) || null;
+}
+
+// ====================================================================================
+// Categories
+// ====================================================================================
+const isBangla = (it) => it.lang === "Bangla";
+const CATS = {
+  new: { title: "Latest Updates", s2: () => true, s4: "/home" },
+  movies: { title: "Movies", s2: (it) => it.kind === "movie", s4: "/movies" },
+  series: { title: "Series", s2: (it) => it.kind === "series", s4: "/series" },
+  anime: { title: "Anime", s2: (it) => it.kind === "anime", s4: "/anime" },
+  bangla: { title: "Bangla & Dubbed", s2: isBangla, s4: "/language/bengali", rt: "/categories/bengali" },
+  korean: { title: "Korean", s2: (it) => it.lang === "Korean", s4: "/category/korean", rt: "/categories/korean" },
+  hindi: { title: "Hindi", s2: (it) => it.lang === "Hindi", s4: "/category/bollywood", rt: "/categories/bollywood" },
+  south: { title: "South Indian", s2: (it) => it.lang === "Tamil" || it.lang === "Telugu", s4: "/category/south-indian", rt: "/categories/tamil" },
+  hollywood: { title: "Hollywood", s2: (it) => it.lang === "English", s4: "/category/hollywood", rt: "/categories/hollywood" },
+  adult: { title: "18+", s2: () => false, s4: "/adult" },
+};
+const SPAN = { new: 1, movies: 1, series: 3, anime: 6, bangla: 6, korean: 6, hindi: 3, south: 6, hollywood: 3 };
+
+async function catPage(key, page, noS4) {
+  const c = CATS[key];
+  const [a, b] = await Promise.all([s2List(page), noS4 ? { items: [] } : s4List(c.s4, page)]);
+  return { items: merge(a.items.filter(c.s2), b.items), maxPage: a.maxPage };
+}
+function animeKeys() {
+  return cached("animekeys", 60, async () => {
+    const lists = [1, 2, 3, 4].map((n) => s4List("/anime", n).then((r) => onlyAnime(r.items)).catch(() => []))
+      .concat([1, 2].map((n) => s1Genre(2, "Anime", "Hottest", n).then((r) => r.items).catch(() => [])))
+      .concat([s1Genre(1, "Anime", "Latest", 1).then((r) => r.items).catch(() => [])]);
+    const ls = await within(Promise.all(lists), 9000, []);
+    return [...new Set([].concat(...ls).map(nameKey))];
+  }).then((l) => new Set(l || []));
+}
+const otherCats = { hindi: ["/category/hollywood", "/category/korean"], hollywood: ["/category/bollywood", "/category/south-indian", "/category/korean"], south: ["/category/hollywood", "/category/korean"], korean: ["/category/bollywood", "/category/hollywood"] };
+function otherKeys(key) {
+  const paths = otherCats[key];
+  if (!paths) return Promise.resolve(new Set());
+  return cached("other" + key, 60, async () => {
+    const lists = [].concat(...paths.map((p) => [1, 2, 3].map((n) => s4List(p, n).then((r) => r.items).catch(() => []))));
+    const ls = await within(Promise.all(lists), 9000, []);
+    return [...new Set([].concat(...ls).map(nameKey))];
+  }).then((l) => new Set(l || []));
+}
+async function listCat(key, n) {
+  const c = CATS[key];
+  if (key === "adult") {
+    const r = await s4List("/adult", n);
+    return { items: (await noAnimation(r.items)).map((it) => ({ ...it, adult: true })), more: r.more };
+  }
+  if (key === "anime") {
+    const k = SPAN.anime;
+    const s2 = Promise.all(Array.from({ length: k }, (_, i) => catPage("anime", (n - 1) * k + i + 1, true).catch(() => ({ items: [] }))))
+      .then((rs) => rs.flatMap((x) => x.items));
+    const [a, f, m] = await Promise.all([s1Genre(2, "Anime", "Hottest", n), s1Genre(1, "Anime", "Latest", n),
+      s4List(c.s4, n).then(async (r) => ({ ...r, items: (await onlyAnime(r.items)).filter((it) => !CARTOON.test(it.title || "")) }))]);
+    const items = merge(a.items, m.items, f.items, await onlyAnime(await s2)).map((it) => ({ ...it, kind: "anime" }));
+    return { items, more: a.more || f.more || m.more || items.length > 0 };
+  }
+  if (c.rt) {
+    const [r0, m0] = await Promise.all([rtList(c.rt, n), s4List(c.s4, n)]);
+    if (r0.items.length || m0.items.length) {
+      const away = await otherKeys(key);
+      const items = byNewest(merge(r0.items, m0.items).filter((it) => !away.has(nameKey(it))));
+      return { items, pages: r0.pages || undefined, more: (r0.pages ? n < r0.pages : false) || m0.more };
+    }
+  }
+  const k = SPAN[key] || 1;
+  const pages = Array.from({ length: k }, (_, i) => (n - 1) * k + i + 1);
+  const an = key === "movies" || key === "series" ? await animeKeys() : null;
+  const rs = await Promise.all(pages.map((p) => catPage(key, p).catch(() => ({ items: [], maxPage: 0 }))));
+  const max = Math.max(0, ...rs.map((r) => r.maxPage || 0));
+  let items = merge(...rs.map((r) => r.items));
+  if (an) items = byNewest(items.filter((it) => it.kind !== "anime" && !an.has(nameKey(it)) && (key === "series" ? it.kind === "series" : it.kind === "movie")));
+  const total = max ? Math.max(1, Math.ceil(max / k)) : undefined;
+  return { items, pages: total, more: total ? n < total : items.length > 0 };
+}
+
+// ====================================================================================
+// Routes
+// ====================================================================================
+const TTL = { "/home": 900, "/list": 900, "/search": 600, "/detail": 1200, "/play": 600, "/tv": 3600, "/rating": 86400, "/sports": 300 };
+const num = (v, d, max) => Math.min(max, Math.max(1, parseInt(v, 10) || d));
+const strip = (it) => {
+  if (!it) return it;
+  const { files, ...rest } = it;
+  return rest;
+};
+
+const ROUTES = {
+  async "/home"() {
+    await adultSet();
+    const [latest, s4] = await Promise.all([s2Home(), s4List("/home", 1)]);
+    const sections = [{ id: "new", title: "Latest Updates", items: merge(latest, s4.items).filter((it) => !it.adult).slice(0, 30) }];
+    return {
+      ok: true, sections: sections.filter((s) => s.items.length).map((s) => ({ ...s, items: s.items.map(strip) })),
+      categories: Object.entries(CATS).map(([id, c]) => ({ id, title: c.title })),
+      app: { moviebox: { ask: "home", note: "The app adds MovieBox's home rows itself." } },
+    };
+  },
+
+  async "/list"(q) {
+    const cat = String(q.get("cat") || "new");
+    if (!CATS[cat]) return { ok: false, error: "Unknown category", categories: Object.keys(CATS) };
+    const page = num(q.get("page"), 1, 5000);
+    await adultSet();
+    const r = await listCat(cat, page);
+    let items = r.items;
+    if (cat !== "adult") items = items.filter((it) => !it.adult);
+    const out = { ok: true, cat, title: CATS[cat].title, page, pages: r.pages || null, more: !!r.more, adult: cat === "adult", items: items.map(strip) };
+    if (cat === "anime") {
+      out.items = out.items.map((it) => ({ ...it, animeCheck: true }));
+      out.app = {
+        moviebox: { ask: "filter", lists: [{ channelId: 2, genre: "Anime", sort: "Hottest", page }, { channelId: 1, genre: "Anime", sort: "Latest", page }], note: "The app adds these MovieBox anime lists itself." },
+        anilist: { ask: "check", note: "The app may check items with animeCheck on AniList and drop the ones that are not anime." },
+      };
+    }
+    return out;
+  },
+
+  async "/search"(q) {
+    const text = String(q.get("q") || "").trim().slice(0, 80);
+    if (text.length < 2) return { ok: true, q: text, items: [] };
+    await adultSet();
+    const [a, b, d] = await Promise.all([s2Search(text), s4Search(text), within(s3Search(text), 12000, [])]);
+    const all = merge(a, b, d);
+    const kq = keyOf(text);
+    const words = kq.split(" ").filter(Boolean);
+    const score = (it) => { const k = keyOf(it.name); return k === kq ? 0 : k.startsWith(kq) ? 1 : words.every((w) => k.includes(w)) ? 2 : 3; };
+    return { ok: true, q: text, items: all.sort((x, y) => score(x) - score(y)).map(strip), app: { moviebox: { ask: "search", keyword: text, note: "The app adds MovieBox's results itself." } } };
+  },
+
+  async "/detail"(q) {
+    const src = String(q.get("src") || "");
+    const id = String(q.get("id") || "");
+    if (!id) return { ok: false, error: "id is needed" };
+    await adultSet();
+
+    if (src === "s2") {
+      const d = await within(s2Detail(id), 22000);
+      if (!d) return { ok: false, error: "Not found" };
+      const item = clean([fromS2({ title: d.title, path: id, poster: d.poster })])[0];
+      if (!item) return { ok: false, error: "Not available" };
+      const eps = (d.episodes || []).filter((e) => e && e.episode > 0).map((e) => ({ season: e.season || 1, episode: e.episode, title: e.title || "", streams: e.streams || [] }));
+      return {
+        ok: true, src, item, synopsis: d.synopsis || "",
+        play: { type: "file", streams: d.streams || [], episodes: eps, more: "/play?id=" + enc(id) },
+        download: { type: "file", note: "The same files: save with the app's own downloader." },
+      };
+    }
+
+    if (src === "s4") {
+      const d = await within(s4Detail(id), 18000);
+      if (!d || !d.item) return { ok: false, error: "Not found" };
+      const item = clean([fromS4(d.item)])[0];
+      if (!item) return { ok: false, error: "Not available" };
+      const twins = await twinsFor(item);
+      return {
+        ok: true, src, item, adult: !!item.adult, synopsis: d.synopsis || "", audio: d.audio || [],
+        seasons: d.seasons || [], other_seasons: d.other_seasons || [],
+        play: { type: "app", provider: "movienestbd", path: id, note: "Open with the app's own Cinedor 4 code." },
+        twins,
+      };
+    }
+
+    if (src === "s1") {
+      // MovieBox: the app gets the info and the video itself. Given the name, this API finds
+      // the same title on the servers it can play (send name, year and kind from the item).
+      const name = String(q.get("name") || "").trim().slice(0, 120);
+      const kind = ["movie", "series", "anime"].includes(q.get("kind")) ? q.get("kind") : "movie";
+      const item = name ? { src: "s1", id, path: id, title: name + (q.get("se") ? " S" + String(q.get("se")).padStart(2, "0") : ""), name, year: String(q.get("year") || "").slice(0, 4), kind } : null;
+      const twins = item && clean([item]).length ? await twinsFor(item) : [];
+      return {
+        ok: true, src, id,
+        play: { type: "app", provider: "moviebox", detailPath: id, note: "The app asks MovieBox itself: info, seasons and video." },
+        twins,
+      };
+    }
+
+    if (src === "s3") {
+      const it = await within(s3Detail(id), 15000);
+      if (!it) return { ok: false, error: "Not found" };
+      return { ok: true, src, item: strip(it), download: { type: "file", files: it.files } };
+    }
+
+    if (src === "rt") {
+      const o = await within(rtPost(id), 15000);
+      if (!o || rtAdult(String(o.title || ""), o)) return { ok: false, error: "Not found" };
+      const item = rtItem(o);
+      if (!item || !clean([item]).length) return { ok: false, error: "Not available" };
+      return { ok: true, src, item, synopsis: item.story || "", play: { type: "embed", ...rtPlay(o), note: "Web players: open in a web view." } };
+    }
+
+    return { ok: false, error: "src must be s1, s2, s3, s4 or rt" };
+  },
+
+  async "/play"(q) {
+    const id = String(q.get("id") || "");
+    if (!/^\/(movie|series|anime|drama)\//.test(id)) return { ok: false, error: "id must be a Cinedor 2 path" };
+    const se = num(q.get("season"), 1, 99);
+    const ep = q.get("ep") ? num(q.get("ep"), 1, 9999) : 0;
+    const streams = await within(s2Qualities(id, se, ep), 20000, []);
+    return { ok: true, id, season: ep ? se : 0, ep, streams };
+  },
+
+  async "/tv"() {
+    if (off("tv")) return { ok: true, count: 0, channels: [], off: true };
+    const files = [["tv_channels.m3u", "Bangladesh"], ["tv_bdxi.m3u", "More Channels"], ["tv_more.m3u", "International"]];
+    let [lists, logos] = await Promise.all([
+      Promise.all(files.map(async ([f, g]) => parseM3u(await getText(E.TV_BASE + f, 12000), g))),
+      getJson(E.TV_BASE + "logos.json", 10000).then((j) => j || {}),
+    ]);
+    // The lists can't be reached: the public iptv-org lists instead.
+    if (!lists.some((l) => l.length)) {
+      lists = await Promise.all(TV_FALLBACK.map(async ([u, g]) => parseM3u(await getText(u, 12000), g)));
+    }
+    const byName = new Map();
+    for (const c of [].concat(...lists)) {
+      const k = c.name.replace(/\((\d{3,4}p|sd|hd|fhd)\)|\[[^\]]*\]/gi, "").trim().toLowerCase();
+      if (!k) continue;
+      if (!byName.has(k)) byName.set(k, { ...c, name: c.name.replace(/\s*\((\d{3,4}p|sd|hd|fhd)\)/gi, "").replace(/\s*\[[^\]]*\]/g, "").trim(), backups: [] });
+      else byName.get(k).backups.push(c.url);
+    }
+    const channels = [...byName.values()];
+    for (const c of channels) if (!c.logo) c.logo = logos[c.name.toLowerCase()] || "";
+    return { ok: true, count: channels.length, channels };
+  },
+
+  async "/sports"() {
+    // Live and upcoming games come from MovieBox's match list. MovieBox refuses this API, so the
+    // app asks it itself and keeps only games that are on now or start in the next 7 days.
+    return {
+      ok: true,
+      matches: [],
+      app: {
+        moviebox: {
+          ask: "sports",
+          host: "h5-sport.aoneroom.com",
+          path: "/wefeed-h5api-bff/live/match-list-v5",
+          keep: "live, or starting within 7 days; drop statusLive 3 (MatchEnded)",
+          note: "The app reads the match list from MovieBox itself.",
+        },
+      },
+    };
+  },
+  async "/rating"(q) {
+    const name = String(q.get("name") || "").trim().slice(0, 80);
+    if (!name) return { ok: false, error: "name is needed" };
+    // IMDb ratings come from MovieBox's search, which the app asks itself.
+    return { ok: true, name, rating: "", app: { moviebox: { ask: "search", keyword: noSeason(name).replace(/\s*\(\d{4}\)\s*$/, "").trim() || name, field: "imdbRatingValue", note: "The app reads the rating from MovieBox's search." } } };
+  },
+};
+
+// The same title on servers this API can play itself (Cinedor 2 first, then the embed server),
+// and Cinedor 3 for a direct download.
+async function twinsFor(it) {
+  const [s2, rt, s3] = await Promise.all([
+    within(findOnS2(it), 9000),
+    within(rtFor(it), 10000),
+    it.kind === "movie" ? within(findOnS3(it), 9000) : null,
+  ]);
+  const out = [];
+  if (s2) out.push({ src: "s2", id: s2.path, title: s2.title, detail: "/detail?src=s2&id=" + enc(s2.path) });
+  if (rt) out.push({ src: "rt", id: rt.item.path, title: rt.item.title, detail: "/detail?src=rt&id=" + enc(rt.item.path) });
+  if (s3) out.push({ src: "s3", id: s3.path, title: s3.title, detail: "/detail?src=s3&id=" + enc(s3.path) });
+  return out;
+}
+
+function parseM3u(text, group) {
+  const out = [];
+  let cur = null;
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const l = line.trim();
+    if (l.startsWith("#EXTINF")) {
+      cur = { name: l.slice(l.lastIndexOf(",") + 1).trim(), logo: (l.match(/tvg-logo="([^"]*)"/) || [])[1] || "", group };
+    } else if (l.startsWith("#EXTVLCOPT")) {
+      const ref = l.match(/http-referr?er=(.*)$/i);
+      if (cur && ref) cur.referer = ref[1].trim();
+    } else if (l && !l.startsWith("#") && cur) {
+      cur.url = l;
+      out.push(cur);
+      cur = null;
+    }
+  }
+  return out;
+}

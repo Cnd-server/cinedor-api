@@ -1,0 +1,19 @@
+name = "cinedor-api"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cinedor-api"
+database_id = "REPLACE_WITH_YOUR_EXISTING_D1_DATABASE_ID"
+
+[vars]
+S2_URL = "https://cinedor-server2.khanbhai19u.workers.dev"
+S4_URL = "https://serverofficial3.cinedor.workers.dev"
+TV_BASE = "https://cinedor.netlify.app/tv/"
+
+# Configure secrets in Cloudflare Dashboard or via wrangler:
+#   npx wrangler secret put ADMIN_PASSWORD
+#   npx wrangler secret put TOKEN_SECRET
+# Apply additive D1 migration without resetting existing data:
+#   npx wrangler d1 execute cinedor-api --file=migrations/0001_universal_downloads.sql

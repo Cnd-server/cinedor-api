@@ -1,0 +1,1566 @@
+// CINEDOR API v2.1.0 — Universal Server Download Management System (Cloudflare Worker)
+// Preserves 100% compatibility with existing Android app routes & D1 tables (settings, keys, logs, daily)
+// Adds unified server normalization, HLS vs Download separation, link tokens, /d/:linkId branded page, and admin diagnostics.
+
+const DEFAULTS = {
+  S2_URL: "https://cinedor-server2.khanbhai19u.workers.dev",
+  S4_URL: "https://serverofficial3.cinedor.workers.dev",
+  S5_URL: "https://filmsoo.vip",
+  S6_URL: "https://moviehubbd.net",
+  TV_BASE: "https://cinedor.netlify.app/tv/",
+};
+const RT_BASE = "https://rtally.site";
+const MB_API_BASE = "https://h5-api.aoneroom.com";
+const MB_WEB_ORIGIN = "https://moviebox01.com";
+const BD_HOSTS = ["https://bdhdmusic23.hair", "https://bdhdmusic23.casa"];
+const MH_HOSTS = ["https://moviehubbd.net", "https://moviehubbd.one", "https://moviehubbd.org"];
+const TV_FALLBACK = [
+  ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
+  ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
+];
+const VERSION = "2.5.0";
+const HOSTS_OF = {
+  s1: ["aoneroom", "moviebox", "hakunaymatata"],
+  s2: ["cinedor-server2"],
+  s3: ["bdhdmusic"],
+  s4: ["serverofficial3"],
+  s5: ["filmsoo"],
+  s6: ["moviehubbd", "driveshare", "mhbcloud"],
+  rt: ["rtally"],
+  tv: ["netlify", "iptv-org", "moviehubbd"],
+};
+const SERVERS = [
+  ["s1", "Cinedor 1 (MovieBox)"],
+  ["s2", "Cinedor 2"],
+  ["s3", "Cinedor 3"],
+  ["s4", "Cinedor 4 (MovieNestBD)"],
+  ["s5", "Cinedor 5 (FilmSoo)"],
+  ["s6", "Cinedor 6 (MovieHubBD)"],
+  ["rt", "Embed server"],
+  ["tv", "Live TV"],
+];
+const SERVER_NAMES = Object.fromEntries(SERVERS);
+const PUBLIC_SERVER_NAMES = {
+  s1: "Cinedor Server 1",
+  s2: "Cinedor Server 2",
+  s3: "Cinedor Server 3",
+  s4: "Cinedor Server 4",
+  s5: "Cinedor Server 5",
+  s6: "Cinedor Server 6",
+  rt: "Cinedor Stream Server",
+  tv: "Cinedor Live TV",
+};
+
+let E = {};
+let DB = null;
+let SET = {};
+const enc = encodeURIComponent;
+const off = (s) => SET["off_" + s] === "1";
+
+export default {
+  async fetch(request, env, ctx) {
+    E = { ...DEFAULTS, ...pick(env) };
+    DB = env && env.DB && typeof env.DB.prepare === "function" ? env.DB : null;
+    const url = new URL(request.url);
+    const route = url.pathname.replace(/\/+$/, "") || "/";
+
+    if (route === "/admin" || route.startsWith("/admin/")) return admin(request, url, route);
+    if (route === "/favicon.ico" || route === "/robots.txt") {
+      return new Response(route === "/robots.txt" ? "User-agent: *\nDisallow: /\n" : null, {
+        status: route === "/robots.txt" ? 200 : 204,
+        headers: { "Content-Type": "text/plain", "Cache-Control": "public, max-age=86400" },
+      });
+    }
+
+    const t0 = Date.now();
+    await loadSettings();
+
+    // Branded CINEDOR Download Page (/d/:linkId)
+    if (route.startsWith("/d/")) {
+      const linkId = route.slice(3).split("/")[0];
+      const res = await renderBrandedDownloadPage(linkId, url, request);
+      if (DB) ctx.waitUntil(logRequest({ id: "page" }, "/d/:linkId", url, res.status, Date.now() - t0, request).catch(() => {}));
+      return res;
+    }
+
+    const r = await serve(request, url, route, ctx);
+    if (DB && route !== "/health" && route !== "/" && (request.method === "GET" || request.method === "POST")) {
+      ctx.waitUntil(logRequest(r.who, route, url, r.res.status, Date.now() - t0, request).catch(() => {}));
+    }
+    return r.res;
+  },
+};
+
+async function serve(request, url, route, ctx) {
+  const origin = request.headers.get("Origin") || "";
+  const out = (res, who) => ({ res, who: who || { id: "-" } });
+  const cors0 = corsHeaders(origin, null);
+
+  if (request.method === "OPTIONS") return out(new Response(null, { status: 204, headers: cors0 }));
+  if (route === "/health" || route === "/") return out(json({ ok: true, name: "Cinedor API", version: VERSION }, 200, cors0));
+  if (SET.api_off === "1") return out(json({ ok: false, error: "The API is paused" }, 503, cors0));
+
+  const who = await checkKey(request.headers.get("X-Api-Key") || "", origin);
+  const cors = corsHeaders(origin, who);
+  if (!who.ok) return out(json({ ok: false, error: who.error }, who.status, cors), who);
+
+  const ip = request.headers.get("CF-Connecting-IP") || "0";
+  if (!rateOk(ip + "|" + who.id, who.rate)) {
+    return out(json({ ok: false, error: "Too many requests, wait a minute" }, 429, { ...cors, "Retry-After": "60" }), who);
+  }
+
+  try {
+    // Public signed link verification & download click redirect
+    if (route === "/links/verify" && request.method === "GET") {
+      return out(await handleVerifyLink(url.searchParams, cors), who);
+    }
+    if (route === "/links/go" && (request.method === "GET" || request.method === "HEAD")) {
+      return out(await handleLinkGo(url.searchParams, cors, ctx, request), who);
+    }
+    if (route === "/links/generate" && request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      return out(await handleGenerateLink(body, who, cors), who);
+    }
+
+    if (request.method !== "GET") return out(json({ ok: false, error: "Only GET" }, 405, cors));
+
+    if (route === "/token") return out(json(await makeToken(ip), 200, { ...cors, "Cache-Control": "no-store" }), who);
+    if ((route === "/detail" || route === "/play" || route === "/u/resolve") && SET.require_token === "1") {
+      if (!(await tokenOk(request.headers.get("X-Token") || "", ip))) {
+        return out(json({ ok: false, error: "Missing or expired token, get a new one from /token" }, 401, cors), who);
+      }
+    }
+    if (route.startsWith("/raw/")) return out(await raw(route, url, cors, ctx), who);
+
+    const handler = ROUTES[route];
+    if (!handler) return out(json({ ok: false, error: "Unknown route" }, 404, cors), who);
+
+    const ttl = TTL[route] || 0;
+    const cacheKey = new Request("https://cache.cinedor-api/v" + (SET.ver || "0") + route + "?" + sortedQuery(url), { method: "GET" });
+    if (ttl) {
+      const hit = await caches.default.match(cacheKey);
+      if (hit) {
+        const r = new Response(hit.body, hit);
+        for (const [k, v] of Object.entries(cors)) r.headers.set(k, v);
+        return out(r, who);
+      }
+    }
+    const body = await handler(url.searchParams, ctx);
+    const res = json(body, 200, { ...cors, "Cache-Control": "private, max-age=" + Math.min(ttl, 300) });
+    if (ttl && body && body.ok !== false) {
+      const keep = new Response(JSON.stringify(body), {
+        headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=" + ttl },
+      });
+      ctx.waitUntil(caches.default.put(cacheKey, keep));
+    }
+    return out(res, who);
+  } catch (e) {
+    return out(json({ ok: false, error: "Server error" }, 500, cors), who);
+  }
+}
+
+// ====================================================================================
+// Database Schema (Existing + Additive Universal Download Tables)
+// ====================================================================================
+let schemaReady = false;
+async function schema() {
+  if (!DB || schemaReady) return;
+  await DB.batch([
+    DB.prepare("CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS keys (id TEXT PRIMARY KEY, key TEXT UNIQUE, name TEXT, created INTEGER, expires INTEGER, enabled INTEGER, origins TEXT, rate INTEGER)"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, kid TEXT, route TEXT, q TEXT, status INTEGER, ms INTEGER, country TEXT)"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS daily (day TEXT, kid TEXT, n INTEGER, err INTEGER, PRIMARY KEY (day, kid))"),
+    DB.prepare("CREATE INDEX IF NOT EXISTS logs_at ON logs (at)"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS server_records (id TEXT PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL DEFAULT '', role TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'unknown', ms INTEGER NOT NULL DEFAULT 0, avg_ms INTEGER NOT NULL DEFAULT 0, total_checks INTEGER NOT NULL DEFAULT 0, failed_checks INTEGER NOT NULL DEFAULT 0, last_checked_at INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '')"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS source_records (source_key TEXT PRIMARY KEY, src TEXT NOT NULL, external_id TEXT NOT NULL, title TEXT NOT NULL, clean_name TEXT NOT NULL, kind TEXT NOT NULL, year TEXT NOT NULL DEFAULT '', poster TEXT NOT NULL DEFAULT '', lang TEXT NOT NULL DEFAULT '', dub INTEGER NOT NULL DEFAULT 0, subtitles_json TEXT NOT NULL DEFAULT '[]', metadata_json TEXT NOT NULL DEFAULT '{}', last_synced_at INTEGER NOT NULL)"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS download_records (id TEXT PRIMARY KEY, source_key TEXT NOT NULL, src TEXT NOT NULL, media_role TEXT NOT NULL, format TEXT NOT NULL, quality TEXT NOT NULL DEFAULT '', size_label TEXT NOT NULL DEFAULT '', language TEXT NOT NULL DEFAULT '', target_url TEXT NOT NULL, verified_ok INTEGER NOT NULL DEFAULT 0, verify_status INTEGER NOT NULL DEFAULT 0, content_type TEXT NOT NULL DEFAULT '', last_verified_at INTEGER NOT NULL)"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS link_tokens (link_id TEXT PRIMARY KEY, source_key TEXT NOT NULL, src TEXT NOT NULL, external_id TEXT NOT NULL, title TEXT NOT NULL, poster TEXT NOT NULL DEFAULT '', year TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'movie', token_hash TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active', created_by TEXT NOT NULL DEFAULT 'admin', allow_share INTEGER NOT NULL DEFAULT 1, max_clicks INTEGER NOT NULL DEFAULT 0, click_count INTEGER NOT NULL DEFAULT 0, last_clicked_at INTEGER NOT NULL DEFAULT 0, meta_json TEXT NOT NULL DEFAULT '{}')"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS download_stats (day TEXT NOT NULL, link_id TEXT NOT NULL, src TEXT NOT NULL, clicks INTEGER NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, link_id, src))"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS error_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, src TEXT NOT NULL, route TEXT NOT NULL, item_id TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT '', message TEXT NOT NULL, retry_count INTEGER NOT NULL DEFAULT 0, resolved_by_src TEXT NOT NULL DEFAULT '')"),
+  ]);
+  schemaReady = true;
+}
+
+const SETTING_DEFAULTS = { require_key: "1", require_token: "0", api_off: "0", rate: "300", ver: "0", default_link_ttl_sec: "3600" };
+let setAt = 0;
+async function loadSettings(force) {
+  if (!DB) { SET = { ...SETTING_DEFAULTS, require_key: "0" }; return; }
+  if (!force && Date.now() - setAt < 30000) return;
+  try {
+    await schema();
+    const { results } = await DB.prepare("SELECT k, v FROM settings").all();
+    SET = { ...SETTING_DEFAULTS };
+    for (const r of results || []) SET[r.k] = String(r.v);
+    setAt = Date.now();
+  } catch (e) {
+    SET = { ...SETTING_DEFAULTS };
+  }
+}
+
+const dayOf = (ms) => new Date(ms + 6 * 3600000).toISOString().slice(0, 10);
+
+function pick(env) {
+  const out = {};
+  for (const k of ["ADMIN_PASSWORD", "TOKEN_SECRET", "S2_URL", "S4_URL", "S5_URL", "S6_URL", "TV_BASE"]) {
+    if (env && typeof env[k] === "string" && env[k].trim()) out[k] = k === "ADMIN_PASSWORD" ? env[k] : env[k].trim().replace(/\/+$/, "");
+  }
+  if (out.TV_BASE) out.TV_BASE += "/";
+  return out;
+}
+
+function corsHeaders(origin, who) {
+  const list = (who && who.origins) || [];
+  const allow = list.length ? (origin && list.includes(origin.replace(/\/+$/, "")) ? origin : "null") : "*";
+  return {
+    "Access-Control-Allow-Origin": allow,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "X-Api-Key, X-Token, Content-Type",
+    "Access-Control-Max-Age": "86400",
+    Vary: "Origin",
+    "X-Content-Type-Options": "nosniff",
+  };
+}
+
+function json(body, status, headers) {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json; charset=utf-8", ...headers } });
+}
+
+function sortedQuery(url) {
+  const p = [...url.searchParams.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  return new URLSearchParams(p).toString();
+}
+
+const hits = new Map();
+function rateOk(who, limit) {
+  const max = Number(limit) || Number(SET.rate) || 300;
+  const now = Date.now();
+  const h = hits.get(who);
+  if (!h || now - h.at > 60000) {
+    hits.set(who, { at: now, n: 1 });
+    if (hits.size > 5000) hits.clear();
+    return true;
+  }
+  h.n++;
+  return h.n <= max;
+}
+
+const keyMem = new Map();
+async function checkKey(key, origin) {
+  const need = SET.require_key === "1" && DB;
+  if (!key) return need ? { ok: false, status: 401, error: "API key needed (X-Api-Key header)", id: "-" } : { ok: true, id: "open" };
+  let row = null;
+  if (DB) {
+    const hit = keyMem.get(key);
+    if (hit && Date.now() - hit.at < 60000) row = hit.row;
+    else {
+      try { await schema(); row = await DB.prepare("SELECT * FROM keys WHERE key = ?").bind(key).first(); } catch (e) { row = null; }
+      keyMem.set(key, { at: Date.now(), row });
+      if (keyMem.size > 2000) keyMem.clear();
+    }
+  }
+  if (!row) return need ? { ok: false, status: 401, error: "Wrong API key", id: "-" } : { ok: true, id: "open" };
+  const origins = String(row.origins || "").split(",").map((x) => x.trim().replace(/\/+$/, "")).filter(Boolean);
+  const who = { ok: true, id: row.id, name: row.name, rate: row.rate || 0, origins };
+  if (!row.enabled) return { ...who, ok: false, status: 403, error: "This key is turned off" };
+  if (row.expires && row.expires < Date.now()) return { ...who, ok: false, status: 403, error: "This key has expired" };
+  if (origins.length && origin && !origins.includes(origin.replace(/\/+$/, ""))) return { ...who, ok: false, status: 403, error: "This website is not allowed for this key" };
+  return who;
+}
+
+async function logRequest(who, route, url, status, ms, request) {
+  await schema();
+  const now = Date.now();
+  const q = [...url.searchParams.entries()].map(([k, v]) => k + "=" + v).join("&").slice(0, 160);
+  const country = (request.cf && request.cf.country) || "";
+  const kid = (who && who.id) || "-";
+  await DB.batch([
+    DB.prepare("INSERT INTO logs (at, kid, route, q, status, ms, country) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(now, kid, route, q, status, ms, country),
+    DB.prepare("INSERT INTO daily (day, kid, n, err) VALUES (?, ?, 1, ?) ON CONFLICT (day, kid) DO UPDATE SET n = n + 1, err = err + excluded.err").bind(dayOf(now), kid, status >= 400 ? 1 : 0),
+  ]);
+}
+
+async function logErr(src, route, itemId, code, msg, retryCount = 0, resolvedBy = "") {
+  if (!DB) return;
+  try {
+    await schema();
+    await DB.prepare("INSERT INTO error_logs (at, src, route, item_id, error_code, message, retry_count, resolved_by_src) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(Date.now(), src, route, itemId || "", code, String(msg || "").slice(0, 300), retryCount, resolvedBy).run();
+  } catch (e) {}
+}
+
+// ====================================================================================
+// Crypto & Token Security
+// ====================================================================================
+async function hmac(secret, text) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(text));
+  return btoa(String.fromCharCode(...new Uint8Array(sig))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const tokenSecret = () => E.TOKEN_SECRET || (E.ADMIN_PASSWORD ? "tok:" + E.ADMIN_PASSWORD : "");
+function sameText(a, b) {
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+async function makeToken(ip) {
+  if (SET.require_token !== "1" || !tokenSecret()) return { ok: true, token: "", expires: 0, note: "Tokens are off" };
+  const exp = Math.floor(Date.now() / 1000) + 600;
+  return { ok: true, token: exp + "." + (await hmac(tokenSecret(), exp + "." + ip)), expires: exp };
+}
+async function tokenOk(t, ip) {
+  if (!tokenSecret()) return true;
+  const [exp, sig] = String(t).split(".");
+  if (!exp || !sig || Number(exp) * 1000 < Date.now()) return false;
+  return sameText(await hmac(tokenSecret(), exp + "." + ip), sig);
+}
+function isSafePublicUrl(u) {
+  try {
+    const p = new URL(u);
+    if (p.protocol !== "https:") return false;
+    if (/^(localhost|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0|\[::1\])/i.test(p.hostname)) return false;
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// ====================================================================================
+// Universal Link Generation, Verification & Branded Download Page
+// ====================================================================================
+const randomKey = (n) => {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const b = crypto.getRandomValues(new Uint8Array(n));
+  return [...b].map((x) => abc[x % abc.length]).join("");
+};
+
+async function signLinkToken(linkId, expiresAt, src, externalId) {
+  const sec = tokenSecret() || "cinedor-ephemeral";
+  return hmac("dl:" + sec, linkId + "." + expiresAt + "." + src + "." + externalId);
+}
+
+async function handleGenerateLink(body, who, cors) {
+  if (!DB) return json({ ok: false, error: "D1 database required" }, 503, cors);
+  await schema();
+  const src = String(body.src || "");
+  const externalId = String(body.externalId || body.id || "").trim();
+  const title = String(body.title || "").trim().slice(0, 180);
+  if (!["s1", "s2", "s3", "s4", "s5", "s6", "rt"].includes(src) || !externalId || !title) {
+    return json({ ok: false, error: "src, externalId, and title are required" }, 400, cors);
+  }
+  const hasTtl = body.ttlSeconds !== undefined && body.ttlSeconds !== null && String(body.ttlSeconds) !== "";
+  const reqTtl = hasTtl ? Number(body.ttlSeconds) : Number(SET.default_link_ttl_sec);
+  const isUnlimited = Number.isFinite(reqTtl) && reqTtl === 0;
+  const ttlSec = isUnlimited ? 0 : Math.max(60, Math.min(30 * 86400, Number.isFinite(reqTtl) && reqTtl > 0 ? reqTtl : 3600));
+  const now = Date.now();
+  const expiresAt = isUnlimited ? 0 : now + ttlSec * 1000;
+  const linkId = "cd_" + randomKey(10);
+  const token = await signLinkToken(linkId, expiresAt, src, externalId);
+  const tokenHash = await sha256Hex(token);
+  const poster = body.poster && isSafePublicUrl(body.poster) ? body.poster : "";
+
+  await DB.prepare("INSERT INTO link_tokens (link_id, source_key, src, external_id, title, poster, year, kind, token_hash, created_at, expires_at, status, created_by, allow_share, max_clicks, click_count, last_clicked_at, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, 0, 0, '{}')")
+    .bind(linkId, src + ":" + externalId, src, externalId, title, poster, String(body.year || "").slice(0, 8), String(body.kind || "movie"), tokenHash, now, expiresAt, who.id || "api", body.allowShare === false ? 0 : 1, Math.max(0, Number(body.maxClicks) || 0)).run();
+
+  return json({
+    ok: true,
+    link: {
+      link_id: linkId,
+      src,
+      external_id: externalId,
+      title,
+      expires_at: expiresAt,
+      status: "active",
+      token,
+      url: "/d/" + linkId + "?token=" + enc(token),
+    },
+  }, 200, cors);
+}
+
+async function verifyLinkRecord(linkId, token) {
+  if (!DB) return { ok: false, code: "NOT_FOUND", error: "Database unavailable" };
+  await schema();
+  const row = await DB.prepare("SELECT * FROM link_tokens WHERE link_id = ?").bind(String(linkId || "")).first();
+  if (!row) return { ok: false, code: "NOT_FOUND", error: "Link not found" };
+  const expected = await signLinkToken(row.link_id, row.expires_at, row.src, row.external_id);
+  const hash = await sha256Hex(String(token || ""));
+  if (!token || !sameText(String(token), expected) || !sameText(hash, row.token_hash)) {
+    return { ok: false, code: "INVALID_TOKEN", error: "Invalid or tampered token" };
+  }
+  if (row.status === "revoked") return { ok: false, code: "REVOKED", error: "Link revoked", link: row };
+  if (row.expires_at > 0 && (row.expires_at < Date.now() || row.status === "expired")) {
+    await DB.prepare("UPDATE link_tokens SET status = 'expired' WHERE link_id = ?").bind(row.link_id).run();
+    return { ok: false, code: "EXPIRED", error: "Link expired", link: row };
+  }
+  if (row.max_clicks > 0 && row.click_count >= row.max_clicks) {
+    return { ok: false, code: "LIMIT_REACHED", error: "Click limit reached", link: row };
+  }
+  return { ok: true, link: row };
+}
+
+async function handleVerifyLink(q, cors) {
+  const res = await verifyLinkRecord(q.get("id") || "", q.get("token") || "");
+  if (!res.ok) return json(res, res.code === "NOT_FOUND" ? 404 : 403, cors);
+  const media = await resolveUniversal(res.link.src, res.link.external_id, res.link.title, res.link.year, res.link.kind);
+  return json({ ok: true, link: res.link, media }, 200, cors);
+}
+
+function buildBrandedFilename(title, quality, format, season, episode, contentType, url) {
+  const cleanTitle = String(title || "Media")
+    .replace(/\|.*$/g, "")
+    .replace(/\b(download|watch\s+online|full\s+movie|full\s+series)\b/gi, " ")
+    .replace(/[\x00-\x1f\r\n"/\\<>:*?|;]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .slice(0, 96) || "Media";
+  const se = Number(season) || 0;
+  const ep = Number(episode) || 0;
+  const epTag = se > 0 && ep > 0 ? ` S${String(se).padStart(2, "0")}E${String(ep).padStart(2, "0")}` : ep > 0 ? ` E${String(ep).padStart(2, "0")}` : "";
+  const qClean = String(quality || "").replace(/[^A-Za-z0-9._ -]/g, "").trim().slice(0, 24);
+  const qTag = qClean && !/^hd$/i.test(qClean) ? ` (${qClean})` : "";
+  const ct = String(contentType || "").toLowerCase();
+  const fmt = String(format || "").toLowerCase();
+  const urlLow = String(url || "").toLowerCase();
+  const ext = ct.includes("matroska") || ct.includes("mkv") || fmt === "mkv" || /\.mkv(\?|$)/.test(urlLow)
+    ? "mkv"
+    : ct.includes("webm") || fmt === "webm" || /\.webm(\?|$)/.test(urlLow)
+    ? "webm"
+    : "mp4";
+  const utf8 = `Cinedor - ${cleanTitle}${epTag}${qTag}.${ext}`.replace(/[\x00-\x1f\r\n"/\\<>:*?|;]+/g, "").replace(/\s{2,}/g, " ").trim();
+  const asciiBase = utf8.replace(/[^\x20-\x7E]/g, "").replace(/\s{2,}/g, " ").trim();
+  const ascii = asciiBase.startsWith("Cinedor - .") || asciiBase.length < 14 ? `Cinedor - Video${epTag}${qTag}.${ext}`.replace(/[^\x20-\x7E]/g, "") : asciiBase;
+  return { ascii, utf8 };
+}
+
+async function handleLinkGo(q, cors, ctx, request) {
+  const linkId = q.get("id") || "";
+  const token = q.get("token") || "";
+  const target = q.get("target") || "";
+  const fileId = (q.get("fileId") || "").trim();
+  const src = q.get("src") || "s2";
+  const qHint = q.get("q") || "";
+  let fmtHint = q.get("fmt") || "";
+  const seHint = parseInt(q.get("se") || "0", 10) || 0;
+  const epHint = parseInt(q.get("ep") || "0", 10) || 0;
+  const res = await verifyLinkRecord(linkId, token);
+  if (!res.ok) return json(res, 403, cors);
+  let finalTarget = target;
+  if (src === "s6") {
+    const safeId = /^[A-Za-z0-9]{4,32}$/.test(fileId)
+      ? fileId
+      : (target.match(/^https:\/\/(?:mhbcloud\.xyz|new\.driveshare\.top)\/(?:file|instant)\/([A-Za-z0-9]{4,32})/i) || [])[1] || "";
+    if (safeId) {
+      const inst = await resolveS6InstantFile(safeId).catch(() => null);
+      if (inst && inst.directUrl && isSafePublicUrl(inst.directUrl)) { finalTarget = inst.directUrl; fmtHint = ""; }
+      else if (inst && inst.mirrors[0] && isSafePublicUrl(inst.mirrors[0].url)) finalTarget = inst.mirrors[0].url;
+      else if (inst && inst.pageUrl && isSafePublicUrl(inst.pageUrl)) finalTarget = inst.pageUrl;
+    }
+  } else if (src === "s4" && /^https:\/\/(?:[a-z0-9-]+\.)*movienestbd\.[a-z]{2,}\/file\/[^/]+$/i.test(target)) {
+    const s4Res = await resolveS4DirectTarget(target).catch(() => null);
+    if (s4Res && s4Res.directUrl && isSafePublicUrl(s4Res.directUrl)) {
+      finalTarget = s4Res.directUrl;
+      fmtHint = "";
+    } else if (s4Res && s4Res.pageUrl && isSafePublicUrl(s4Res.pageUrl)) {
+      finalTarget = s4Res.pageUrl;
+    }
+  }
+  if (!isSafePublicUrl(finalTarget) || /\.m3u8(\?|$)/i.test(finalTarget)) {
+    return json({ ok: false, error: "Invalid or non-downloadable target URL" }, 400, cors);
+  }
+  const now = Date.now();
+  const isHead = request && request.method === "HEAD";
+  const recordClick = () => {
+    if (!DB) return;
+    ctx.waitUntil(DB.batch([
+      DB.prepare("UPDATE link_tokens SET click_count = click_count + 1, last_clicked_at = ? WHERE link_id = ?").bind(now, linkId),
+      DB.prepare("INSERT INTO download_stats (day, link_id, src, clicks, success_count, fail_count) VALUES (?, ?, ?, 1, 1, 0) ON CONFLICT (day, link_id, src) DO UPDATE SET clicks = clicks + 1, success_count = success_count + 1").bind(dayOf(now), linkId, src),
+    ]).catch(() => {}));
+  };
+  if (fmtHint.toUpperCase() === "PAGE") {
+    if (!isHead) recordClick();
+    return Response.redirect(finalTarget, 302);
+  }
+  try {
+    const upHeaders = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" };
+    const rangeHeader = (request && request.headers.get("Range")) || "";
+    if (rangeHeader) upHeaders.Range = rangeHeader;
+    if (src === "s5") upHeaders.Referer = "https://filmsoo.vip/";
+    else if (src === "s1" || /hakunaymatata\.com/i.test(finalTarget)) upHeaders.Referer = "https://moviebox01.com/";
+    const upRes = await fetch(finalTarget, { method: isHead ? "HEAD" : "GET", headers: upHeaders, redirect: "follow" });
+    const ct = String(upRes.headers.get("Content-Type") || "").toLowerCase();
+    if (!upRes.ok || ct.includes("text/html") || ct.includes("application/xhtml+xml")) {
+      if (!isHead) recordClick();
+      return Response.redirect(finalTarget, 302);
+    }
+    if (!isHead && (!rangeHeader || /^bytes=0-/i.test(rangeHeader))) recordClick();
+    const names = buildBrandedFilename(res.link.title, qHint, fmtHint, seHint, epHint, ct, finalTarget);
+    const outHeaders = new Headers({
+      ...cors,
+      "Content-Disposition": `attachment; filename="${names.ascii}"; filename*=UTF-8''${enc(names.utf8)}`,
+      "Content-Type": ct || "application/octet-stream",
+      "Accept-Ranges": upRes.headers.get("Accept-Ranges") || "bytes",
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
+    });
+    const len = upRes.headers.get("Content-Length");
+    const cr = upRes.headers.get("Content-Range");
+    if (len) outHeaders.set("Content-Length", len);
+    if (cr) outHeaders.set("Content-Range", cr);
+    return new Response(isHead ? null : upRes.body, { status: upRes.status, headers: outHeaders });
+  } catch {
+    if (!isHead) recordClick();
+    return Response.redirect(finalTarget, 302);
+  }
+}
+
+async function renderBrandedDownloadPage(linkId, url) {
+  const token = url.searchParams.get("token") || "";
+  const lang = url.searchParams.get("lang") === "bn" ? "bn" : "en";
+  const verified = await verifyLinkRecord(linkId, token);
+  const escHtml = (s) => String(s == null ? "" : s).replace(/[&<>\"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+
+  if (!verified.ok) {
+    const title = verified.code === "EXPIRED" || verified.code === "REVOKED"
+      ? (lang === "bn" ? "লিংকের মেয়াদ শেষ বা বাতিল হয়েছে" : "Link Expired or Revoked")
+      : (lang === "bn" ? "অকার্যকর ডাউনলোড লিংক" : "Invalid Download Link");
+    return new Response(
+      `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CINEDOR — ${escHtml(title)}</title><style>*{box-sizing:border-box}body{margin:0;background:#0b0b0d;color:#f2f2f3;font:15px/1.5 system-ui,-apple-system,sans-serif;display:grid;place-items:center;min-height:100vh;padding:20px}.box{width:100%;max-width:460px;background:#17171b;border:1px solid #26262c;border-radius:18px;padding:28px;text-align:center}.brand{font-weight:800;font-size:20px;letter-spacing:.04em}.brand b{color:#e50914}h1{font-size:20px;margin:18px 0 8px}p{color:#a3a3ab;margin:0;font-size:14px}</style></head><body><div class="box"><div class="brand">CINE<b>DOR</b></div><h1>${escHtml(title)}</h1><p>${escHtml(verified.error)}</p></div></body></html>`,
+      { status: verified.code === "NOT_FOUND" ? 404 : 403, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+    );
+  }
+
+  const media = await resolveUniversal(verified.link.src, verified.link.external_id, verified.link.title, verified.link.year, verified.link.kind);
+  const item = (media && media.item) || { title: verified.link.title, year: verified.link.year, poster: verified.link.poster };
+  const poster = item.poster || verified.link.poster || "";
+  const dls = (media && media.downloadOptions) || [];
+  const sts = (media && media.streamOptions) || [];
+  const eps = (media && media.episodes) || [];
+  const pubSrv = (s) => PUBLIC_SERVER_NAMES[s] || ("Cinedor " + String(s || "").toUpperCase());
+  const dlHtml = dls.length
+    ? dls.map((d) => `<a class="opt" href="/links/go?id=${enc(linkId)}&token=${enc(token)}&src=${enc(d.src)}&target=${enc(d.url)}&q=${enc(d.quality || "")}&fmt=${enc(d.format || "")}"><div class="info"><b>${escHtml(d.quality)} · ${escHtml(d.format)}${d.language ? " · " + escHtml(d.language) : ""}</b><small>${escHtml(pubSrv(d.src))}${d.size ? " · " + escHtml(d.size) : ""}</small></div><span class="act">${lang === "bn" ? "ডাউনলোড" : "Download"}</span></a>`).join("")
+    : `<p class="mute">${lang === "bn" ? "এই টাইটেলের জন্য অনুমোদিত ডাউনলোড ফাইল পাওয়া যায়নি।" : "No verified direct download file available for this title."}</p>`;
+  const stHtml = sts.length
+    ? sts.map((s) => `<a class="opt sec" href="${escHtml(s.url)}" target="_blank" rel="noopener noreferrer"><div class="info"><b>${escHtml(s.quality)} · ${escHtml(s.type.toUpperCase())}${s.language ? " · " + escHtml(s.language) : ""}</b><small>${escHtml(pubSrv(s.src))}</small></div><span class="act">${lang === "bn" ? "স্ট্রিম" : "Watch"}</span></a>`).join("")
+    : "";
+  const epHtml = eps.length
+    ? `<div class="card" style="margin-top:18px"><h2>${lang === "bn" ? "এপিসোড তালিকা" : "Episodes"} (${eps.length})</h2>${eps.map((ep) => `<div style="padding:12px 0;border-top:1px solid #26262c"><div style="font-weight:700;margin-bottom:8px">S${String(ep.season).padStart(2, "0")}E${String(ep.episode).padStart(2, "0")} — ${escHtml(ep.title || ("Episode " + ep.episode))}</div><div style="display:flex;flex-wrap:wrap;gap:8px">${(ep.downloads || []).map((d) => `<a class="act" style="text-decoration:none;min-height:36px;padding:0 12px;font-size:12px" href="/links/go?id=${enc(linkId)}&token=${enc(token)}&src=${enc(d.src)}&target=${enc(d.url)}&q=${enc(d.quality || "")}&fmt=${enc(d.format || "")}&se=${ep.season}&ep=${ep.episode}">${escHtml(d.src.toUpperCase())} · ${escHtml(d.quality)} ${escHtml(d.format)}${d.language ? " · " + escHtml(d.language) : ""}${d.size ? " (" + escHtml(d.size) + ")" : ""}</a>`).join("")}${(ep.streams || []).map((s) => `<a class="act" style="text-decoration:none;min-height:36px;padding:0 12px;font-size:12px;background:#26262c" href="${escHtml(s.url)}" target="_blank" rel="noopener noreferrer">${escHtml(s.src.toUpperCase())} · ${escHtml(s.quality)} ${escHtml(s.type.toUpperCase())}${s.language ? " · " + escHtml(s.language) : ""}</a>`).join("")}</div></div>`).join("")}</div>`
+    : "";
+
+  return new Response(
+    `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escHtml(item.title)} — CINEDOR</title><style>*{box-sizing:border-box}body{margin:0;background:#0b0b0d;color:#f2f2f3;font:15px/1.5 system-ui,-apple-system,sans-serif}.wrap{max-width:920px;margin:0 auto;padding:16px 16px 48px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:14px;border-bottom:1px solid #26262c}.brand{font-weight:800;font-size:20px;letter-spacing:-.02em}.brand b{color:#e50914}.h-acts{display:flex;gap:8px;align-items:center}.btn{display:inline-flex;align-items:center;justify-content:center;min-height:40px;color:#f2f2f3;background:#17171b;text-decoration:none;border:1px solid #26262c;padding:0 14px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer}.hero{position:relative;overflow:hidden;background:#17171b;border:1px solid #26262c;border-radius:18px;padding:20px;margin-top:18px;display:grid;gap:20px}.hero-bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.22;filter:blur(28px);transform:scale(1.1);pointer-events:none}.hero-scrim{position:absolute;inset:0;background:linear-gradient(to top,#17171b,rgba(23,23,27,.82),rgba(23,23,27,.58));pointer-events:none}.hero>*:not(.hero-bg):not(.hero-scrim){position:relative;z-index:1}@media(min-width:680px){.hero{grid-template-columns:190px 1fr;padding:24px}}.poster{width:168px;margin:0 auto;aspect-ratio:2/3;object-fit:cover;border-radius:12px;background:#0f0f12;border:1px solid rgba(255,255,255,.12);display:block}@media(min-width:680px){.poster{width:100%}}h1{margin:6px 0 8px;font-size:24px;line-height:1.25;text-align:center}@media(min-width:680px){h1{font-size:28px;text-align:left}}.meta{color:#a3a3ab;font-size:13px;margin-bottom:12px;text-align:center}@media(min-width:680px){.meta{text-align:left}}.grid{display:grid;gap:18px;margin-top:18px}@media(min-width:760px){.grid{grid-template-columns:1fr 1fr}}.card{background:#17171b;border:1px solid #26262c;border-radius:18px;padding:18px}.card h2{margin:0 0 12px;font-size:16px}.opt{display:flex;flex-direction:column;gap:10px;padding:14px;background:#0f0f12;border:1px solid #26262c;border-radius:12px;color:#f2f2f3;text-decoration:none;margin-top:10px}@media(min-width:520px){.opt{flex-direction:row;align-items:center;justify-content:space-between}}.info{min-width:0}.opt small{display:block;color:#a3a3ab;font-size:12px;margin-top:2px}.act{display:inline-flex;align-items:center;justify-content:center;min-height:44px;background:#e50914;color:#fff;padding:0 18px;border-radius:10px;font-weight:600;font-size:13px;white-space:nowrap}@media(min-width:520px){.act{min-height:38px}}.opt.sec .act{background:#26262c}.mute{color:#c8c8d0;font-size:14px;margin:0;line-height:1.55}</style></head><body><div class="wrap"><header><div class="brand">CINE<b>DOR</b></div><div class="h-acts"><button type="button" class="btn" onclick="navigator.clipboard&&navigator.clipboard.writeText(location.href).then(()=>{this.textContent='${lang === "bn" ? "কপি হয়েছে" : "Copied"}'})">${lang === "bn" ? "লিংক কপি" : "Copy Link"}</button><a class="btn" href="?token=${enc(token)}&lang=${lang === "en" ? "bn" : "en"}">${lang === "en" ? "বাংলা" : "EN"}</a></div></header><div class="hero">${poster ? `<img class="hero-bg" src="${escHtml(poster)}" referrerpolicy="no-referrer" alt="">` : ""}<div class="hero-scrim"></div>${poster ? `<img class="poster" src="${escHtml(poster)}" referrerpolicy="no-referrer" alt="${escHtml(item.title)}">` : `<div class="poster"></div>`}<div><div class="meta">CINEDOR · ${escHtml((item.kind || "movie").toUpperCase())}${item.year ? " · " + escHtml(item.year) : ""}${verified.link.expires_at === 0 ? (lang === "bn" ? " · মেয়াদ: আনলিমিটেড (স্থায়ী লিংক)" : " · Expires: Unlimited") : ""}</div><h1>${escHtml(item.name || item.title)}</h1><div class="meta">${escHtml([(media.qualities || []).join(" · "), (media.languages || []).join(", ")].filter(Boolean).join(" · "))}</div><p class="mute">${escHtml(media.synopsis || "")}</p></div></div><div class="grid"><div class="card"><h2>${lang === "bn" ? "অনুমোদিত ডাউনলোড" : "Authorized Downloads"}</h2>${dlHtml}</div>${stHtml ? `<div class="card"><h2>${lang === "bn" ? "স্ট্রিম ও এমবেড" : "Stream & Embed"}</h2>${stHtml}</div>` : ""}</div>${epHtml}</div></body></html>`,
+    { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+  );
+}
+
+// ====================================================================================
+// Upstream Helpers + Legacy Routes (Preserved for Android App)
+// ====================================================================================
+const UA = { "User-Agent": "CinedorAPI/2.1" };
+const LAST = new Map();
+const hostKey = (u) => (String(u).match(/^https?:\/\/([^/]+)/) || [])[1] || String(u);
+function note(u, why) { if (why) LAST.set(hostKey(u), why); else LAST.delete(hostKey(u)); }
+
+async function getJson(url, ms = 12000) {
+  for (let attempt = 0; attempt <= 1; attempt++) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), ms);
+    try {
+      const r = await fetch(url, { headers: { ...UA, Accept: "application/json" }, signal: ctl.signal });
+      note(url, r.ok ? "" : "HTTP " + r.status);
+      if (r.ok) return await r.json();
+      if (r.status < 500) return null;
+    } catch (e) {
+      note(url, e && e.name === "AbortError" ? "Timed out" : "Could not connect");
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  return null;
+}
+
+async function getText(url, ms = 12000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal, headers: { ...UA, Accept: "text/html,*/*" } });
+    note(url, r.ok ? "" : "HTTP " + r.status);
+    return r.ok ? await r.text() : null;
+  } catch (e) {
+    note(url, e && e.name === "AbortError" ? "Timed out" : "Could not connect");
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+const mem = new Map();
+async function cached(key, minutes, fn) {
+  const hit = mem.get(key);
+  if (hit && Date.now() - hit.at < minutes * 60000) return hit.value;
+  const value = await fn().catch(() => null);
+  if (value != null && (!Array.isArray(value) || value.length)) mem.set(key, { at: Date.now(), value });
+  return value;
+}
+const within = (p, ms, fallback = null) => Promise.race([p, new Promise((ok) => setTimeout(() => ok(fallback), ms))]);
+
+const ENT = { amp: "&", quot: '"', apos: "'", rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", ndash: "–", mdash: "—", hellip: "…", nbsp: " ", "#039": "'" };
+const unEntity = (t) => String(t || "").replace(/&(#\d+|#x[0-9a-f]+|[a-z]+);/gi, (m, c) =>
+  c[0] === "#" ? String.fromCodePoint(c[1].toLowerCase() === "x" ? parseInt(c.slice(2), 16) : Number(c.slice(1))) : ENT[c.toLowerCase()] || m);
+function cleanName(t) {
+  return unEntity(t).replace(/\|.*$/g, " ").replace(/\[[^\]]*\]|\{[^}]*\}/g, " ").replace(/\((19|20)\d{2}\)/g, " ").replace(/\b(full\s*hd|hdtc|hdts|hdcam|hdrip|pre-?dvd|cam-?rip|dvdscr|tsrip|telesync|telecine|hq-?rip|web-?dl|web-?rip|bluray|brrip|dvdrip|hevc|x26[45]|10bit|1080p|720p|480p|4k|uhd|org|dual audio|multi audio|esub|ddp?5\.?1|dd5\.?1|aac|atmos|hdr10\+?)\b/gi, " ").replace(/\s{2,}/g, " ").trim().replace(/[\s,&+|:–-]+$/, "");
+}
+const LANG_WORDS = [["Bangla", /\b(bangla|bengali)\b/i], ["Hindi", /\bhindi\b/i], ["Tamil", /\btamil\b/i], ["Telugu", /\btelugu\b/i], ["English", /\benglish\b/i], ["Korean", /\bkorean\b/i]];
+const yearOf = (t) => (String(t || "").match(/\b(19|20)\d{2}\b/) || [""])[0];
+const seasonOf = (t) => { const m = String(t || "").match(/\bS(?:eason)?\s?0*(\d{1,2})\b/i); return m ? Number(m[1]) : 0; };
+const langOf = (t) => { for (const [n, re] of LANG_WORDS) if (re.test(t)) return n; return ""; };
+const isDub = (t) => /dubbed|\bdub\b|dual audio/i.test(t);
+const keyOf = (t) => String(t || "").toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g, " ").replace(/\b(19|20)\d{2}\b/g, " ").replace(/[^a-z0-9ঀ-৿]+/g, " ").trim();
+const matchKey = (it) => keyOf(cleanName(it.title)) + "|" + (it.year || "") + "|" + seasonOf(it.title);
+const noSeason = (t) => String(t || "").replace(/\s*\b(S(?:eason)?\s?\d{1,2}|Season\s*\d+)\b.*$/i, "").trim();
+
+function fromS2(x) {
+  const p = String(x.path || "");
+  const kind = /^\/anime\//.test(p) ? "anime" : /^\/(series|drama)\//.test(p) ? "series" : "movie";
+  return { src: "s2", id: p, path: p, title: x.title || "", name: cleanName(x.title) || x.title || "", year: yearOf(x.title), poster: x.poster || "", kind, lang: langOf(x.title), dub: isDub(x.title) };
+}
+const s2Home = () => off("s2") ? Promise.resolve([]) : cached("s2home", 15, async () => ((await getJson(E.S2_URL + "/home")) || {}).items?.map(fromS2) || []);
+const s2List = async (page = 1) => off("s2") ? { items: [], maxPage: 0 } : (await cached("s2list" + page, 15, async () => { const j = await getJson(E.S2_URL + "/list?page=" + page); return j ? { items: (j.items || []).map(fromS2), maxPage: j.maxPage || 0 } : null; })) || { items: [], maxPage: 0 };
+const s2Search = (q) => off("s2") ? Promise.resolve([]) : cached("s2q" + q, 10, async () => ((await getJson(E.S2_URL + "/search?q=" + enc(q))) || {}).items?.map(fromS2) || []);
+const s2Detail = (path) => off("s2") ? Promise.resolve(null) : cached("s2d" + path, 20, () => getJson(E.S2_URL + "/detail?path=" + enc(path), 18000));
+const s2Qualities = async (path, se, ep) => off("s2") ? [] : (((await getJson(E.S2_URL + "/qualities?path=" + enc(path) + (ep ? "&season=" + se + "&ep=" + ep : ""), 15000)) || {}).streams || []);
+
+function fromS4(x) {
+  const t = x.title || "";
+  return { src: "s4", id: x.id || x.path, path: x.path || x.id, title: t, name: cleanName(t) || t, year: x.year || yearOf(t), poster: x.poster || "", kind: x.type === "series" || x.type === "tv" ? "series" : x.type === "anime" ? "anime" : "movie", lang: langOf(t), dub: isDub(t) };
+}
+const s4List = async (path, page = 1) => off("s4") ? { items: [], more: false } : (await cached("s4" + path + page, 15, async () => { const j = await getJson(E.S4_URL + (path === "/home" ? "/home?page=" + page : "/list?path=" + enc(path) + "&page=" + page), 15000); return j ? { items: (j.items || []).map(fromS4), more: !!j.hasMore } : null; })) || { items: [], more: false };
+const s4Search = (q) => off("s4") ? Promise.resolve([]) : cached("s4q" + q, 10, async () => ((await getJson(E.S4_URL + "/search?q=" + enc(q), 15000)) || {}).items?.map(fromS4) || []);
+const s4Detail = (path) => off("s4") ? Promise.resolve(null) : cached("s4d" + path, 20, () => getJson(E.S4_URL + "/detail?path=" + enc(path), 18000));
+
+let mbSession = null;
+function formatByteSize(bytesVal) {
+  const n = Number(bytesVal || 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+  if (n >= 1024 * 1024) return Math.round(n / (1024 * 1024)) + " MB";
+  return "";
+}
+async function mbGetSession(force = false) {
+  if (!force && mbSession && Date.now() - mbSession.at < 5 * 3600000) return mbSession;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 9000);
+  try {
+    const res = await fetch(MB_API_BASE + "/wefeed-h5api-bff/home", {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "application/json",
+        Origin: MB_WEB_ORIGIN,
+        Referer: MB_WEB_ORIGIN + "/",
+        "X-Client-Info": JSON.stringify({ timezone: "Asia/Dhaka" }),
+        "X-Request-Lang": "en",
+      },
+      signal: ctl.signal,
+    });
+    if (!res.ok) return null;
+    let tok = "";
+    try { tok = String((JSON.parse(res.headers.get("x-user") || "{}") || {}).token || "").trim(); } catch {}
+    if (!tok) {
+      const m = (res.headers.get("set-cookie") || "").match(/(?:^|,\s*|;\s*)token=([^;\s]+)/i);
+      if (m) tok = m[1];
+    }
+    if (res.body && res.body.cancel) await res.body.cancel().catch(() => {});
+    if (!tok) return null;
+    mbSession = { token: tok, cookie: "token=" + tok, at: Date.now() };
+    return mbSession;
+  } catch { return null; } finally { clearTimeout(t); }
+}
+async function mbFetch(apiPath, opts = {}) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const sess = await mbGetSession(attempt > 0);
+    if (!sess) return null;
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), opts.ms || 10000);
+    try {
+      const headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "application/json",
+        Authorization: "Bearer " + sess.token,
+        Cookie: sess.cookie,
+        Origin: MB_WEB_ORIGIN,
+        Referer: MB_WEB_ORIGIN + (opts.refererPath || "/"),
+        "X-Client-Info": JSON.stringify({ timezone: "Asia/Dhaka" }),
+        "X-Request-Lang": "en",
+        "X-Source": "hola",
+        "X-Vip-Restrict": "0",
+        "X-No-High-Risk-Restrict": "1",
+      };
+      if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+      const res = await fetch(MB_API_BASE + apiPath, {
+        method: opts.method || "GET",
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        signal: ctl.signal,
+      });
+      if ((res.status === 400 || res.status === 401) && attempt === 0) {
+        if (res.body && res.body.cancel) await res.body.cancel().catch(() => {});
+        continue;
+      }
+      if (!res.ok) return null;
+      const j = await res.json();
+      if (j && (j.code === 401 || /invalid token/i.test(String(j.message || ""))) && attempt === 0) continue;
+      if (!j || j.code !== 0) return null;
+      return j.data || null;
+    } catch {} finally { clearTimeout(t); }
+  }
+  return null;
+}
+function fromMbSubject(x) {
+  const dp = String((x && x.detailPath) || "").trim();
+  const title = unEntity(String((x && x.title) || "")).trim();
+  if (!dp || !title || (x && x.subjectType === 6)) return null;
+  const genre = String((x && x.genre) || "");
+  const country = String((x && x.countryName) || "");
+  const coverUrl = String((x && x.cover && x.cover.url) || "").trim();
+  const year = (String((x && x.releaseDate) || "").match(/\b(19|20)\d{2}\b/) || [])[0] || yearOf(title);
+  const anime = /\banime\b|\banimation\b/i.test(genre + " " + title);
+  const series = (x && x.subjectType === 2) || /\b(s\d{1,2}|season\s*\d+)\b/i.test(title);
+  const cLang = country === "Bangladesh" ? "Bangla" : /korea/i.test(country) ? "Korean" : country === "India" ? "Hindi" : /united states|united kingdom/i.test(country) ? "English" : "";
+  return { src: "s1", id: dp, path: dp, title, name: cleanName(title) || title, year, poster: coverUrl && isSafePublicUrl(coverUrl) ? coverUrl : "", kind: anime ? "anime" : series ? "series" : "movie", lang: langOf(title + " " + genre) || cLang, dub: isDub(title), rating: (x && x.imdbRatingValue) ? String(x.imdbRatingValue) : "" };
+}
+const s1Home = () => off("s1") ? Promise.resolve([]) : cached("s1home", 15, async () => {
+  const d = await mbFetch("/wefeed-h5api-bff/subject/trending?page=1&perPage=18");
+  return ((d && d.subjectList) || []).map(fromMbSubject).filter(Boolean);
+});
+const s1List = async (cat = "new", page = 1) => off("s1") ? { items: [], more: false } : (await cached("s1l" + cat + page, 15, async () => {
+  if (cat === "new") {
+    const d = await mbFetch("/wefeed-h5api-bff/subject/trending?page=" + page + "&perPage=18");
+    const items = ((d && d.subjectList) || []).map(fromMbSubject).filter(Boolean);
+    return { items, more: items.length >= 16 };
+  }
+  const map = { movies: { channelId: 1 }, series: { channelId: 2 }, anime: { channelId: 1006 }, bangla: { channelId: 1, country: "Bangladesh" }, korean: { country: "Korea" }, hindi: { channelId: 1, country: "India" }, hollywood: { channelId: 1, country: "United States" } };
+  const body = map[cat] || { channelId: 1 };
+  const d = await mbFetch("/wefeed-h5api-bff/subject/filter", { method: "POST", body: { page, perPage: 18, ...body } });
+  const items = ((d && d.items) || []).map(fromMbSubject).filter(Boolean);
+  return { items, more: items.length >= 16 };
+})) || { items: [], more: false };
+const s1Search = (q) => (off("s1") || !q) ? Promise.resolve([]) : cached("s1q" + keyOf(q), 10, async () => {
+  const d = await mbFetch("/wefeed-h5api-bff/subject/search", { method: "POST", body: { keyword: q, page: 1, perPage: 18, subjectType: 0 } });
+  return ((d && d.items) || []).map(fromMbSubject).filter(Boolean);
+});
+function normalizeMbLang(raw) {
+  const clean = String(raw || "").replace(/\s*dub(bed)?\s*$/i, "").trim();
+  if (!clean) return "";
+  if (/bangla|bengali/i.test(clean)) return "Bangla";
+  if (/hindi/i.test(clean)) return "Hindi";
+  if (/english/i.test(clean)) return "English";
+  if (/tamil/i.test(clean)) return "Tamil";
+  if (/telugu/i.test(clean)) return "Telugu";
+  if (/korean/i.test(clean)) return "Korean";
+  return clean;
+}
+async function mbEpisodeFiles(subjectId, detailPath, se, ep, langLabel = "", isDubFlag = false) {
+  const refPath = "/detail/" + detailPath;
+  const [playD, dlD] = await Promise.all([
+    mbFetch(`/wefeed-h5api-bff/subject/play?subjectId=${enc(subjectId)}&se=${se}&ep=${ep}&detailPath=${enc(detailPath)}&streamSignType=1`, { refererPath: refPath, ms: 9000 }),
+    mbFetch(`/wefeed-h5api-bff/subject/download?subjectId=${enc(subjectId)}&se=${se}&ep=${ep}&detailPath=${enc(detailPath)}`, { refererPath: refPath, ms: 9000 }),
+  ]);
+  const byRes = new Map();
+  for (const r of [...((playD && playD.streams) || []), ...((dlD && dlD.downloads) || [])]) {
+    const rawR = String((r && (r.resolutions || r.resolution)) || "").replace(/p$/i, "").trim();
+    const quality = /^\d{3,4}$/.test(rawR) ? rawR + "p" : rawR || "HD";
+    const size = formatByteSize(r && r.size);
+    const u = String((r && r.url) || "").trim();
+    const have = byRes.get(quality);
+    if (!u || !isSafePublicUrl(u) || /\.m3u8(\?|$)/i.test(u)) {
+      if (have && !have.size && size) byRes.set(quality, { ...have, size });
+      continue;
+    }
+    const fmt = String(r.format || "MP4").toUpperCase();
+    if (!have) byRes.set(quality, { quality, format: fmt, size, url: u, language: langLabel, dub: isDubFlag });
+    else if (!have.size && size) byRes.set(quality, { ...have, size });
+  }
+  const files = [...byRes.values()].sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0));
+  const subtitles = [...new Set(((dlD && dlD.captions) || []).map((c) => String((c && (c.lanName || c.lan)) || "").trim()).filter(Boolean))];
+  return { files, subtitles };
+}
+async function s1Detail(rawId, targetSeason = 0, targetEp = 0) {
+  if (off("s1") || !rawId) return null;
+  const dp = String(rawId).trim().replace(/^https?:\/\/[^/]+/, "").replace(/^\/+/, "").replace(/^detail\//i, "").replace(/\/+$/, "");
+  if (!dp) return null;
+  return cached(`s1d_${dp}_${targetSeason}_${targetEp}`, 15, async () => {
+    const d = await mbFetch("/wefeed-h5api-bff/detail?detailPath=" + enc(dp), { refererPath: "/detail/" + dp, ms: 10000 });
+    const subj = d && d.subject;
+    const item = subj ? fromMbSubject(subj) : null;
+    const sid = String((subj && subj.subjectId) || "").trim();
+    if (!item || !sid) return null;
+    const seasons = ((d && d.resource && d.resource.seasons) || []).filter((s) => Number(s && s.se) > 0);
+    const isSeries = (subj && subj.subjectType === 2) || seasons.some((s) => Number(s.maxEp) > 0);
+    const audioDubs = ((subj && subj.dubs) || []).filter((x) => x && (x.type === 0 || x.type === undefined) && x.subjectId && x.detailPath);
+    const origDub = audioDubs.find((x) => x.original) || audioDubs.find((x) => x.detailPath === dp);
+    const origLang = normalizeMbLang((origDub && origDub.lanName) || item.lang || "");
+    const altDubs = audioDubs.filter((x) => !x.original && x.detailPath !== dp);
+    const prefDub = altDubs.find((x) => /bangla|bengali/i.test(String(x.lanName || ""))) || altDubs.find((x) => /hindi/i.test(String(x.lanName || ""))) || altDubs[0] || null;
+    const prefDubLang = prefDub ? normalizeMbLang(prefDub.lanName || "") || "Dub" : "";
+    const dubLanguages = [...new Set([origLang, ...audioDubs.map((x) => normalizeMbLang(x.lanName || ""))].filter(Boolean))];
+    if (prefDub) item.dub = true;
+    if (!item.lang && origLang) item.lang = origLang;
+
+    const fetchCombined = async (seNum, epNum) => {
+      const [oRes, dRes] = await Promise.all([
+        mbEpisodeFiles(sid, dp, seNum, epNum, origLang || item.lang || "", false),
+        prefDub ? mbEpisodeFiles(prefDub.subjectId, prefDub.detailPath, seNum, epNum, prefDubLang, true) : Promise.resolve({ files: [], subtitles: [] }),
+      ]);
+      const seen = new Set(), files = [];
+      for (const f of [...dRes.files, ...oRes.files]) {
+        if (!f.url || seen.has(f.url)) continue;
+        seen.add(f.url);
+        files.push(f);
+      }
+      files.sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0));
+      return { files, subtitles: [...new Set([...oRes.subtitles, ...dRes.subtitles])] };
+    };
+
+    if (!isSeries) {
+      const top = await fetchCombined(0, 0);
+      return { item, synopsis: String((subj && subj.description) || "").slice(0, 650), seasons, dubLanguages, files: top.files, subtitles: top.subtitles, episodes: [] };
+    }
+    const pickedSe = (targetSeason > 0 ? seasons.find((s) => Number(s.se) === targetSeason) : null) || seasons[0] || { se: 1, maxEp: 1 };
+    const seNum = Number(pickedSe.se || 1);
+    const maxEp = Number(pickedSe.maxEp || 1);
+    const epNums = targetEp > 0 ? [targetEp] : Array.from({ length: Math.min(maxEp, 3) }, (_, i) => i + 1);
+    const episodes = await Promise.all(epNums.map(async (epNum) => {
+      const m = await fetchCombined(seNum, epNum);
+      return { season: seNum, episode: epNum, title: `Season ${seNum} Episode ${epNum}`, files: m.files, subtitles: m.subtitles };
+    }));
+    return { item, synopsis: String((subj && subj.description) || "").slice(0, 650), seasons, dubLanguages, files: [], subtitles: episodes[0] ? episodes[0].subtitles : [], episodes: episodes.filter((e) => e.files.length > 0) };
+  });
+}
+
+const S5_HDR = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  Referer: "https://filmsoo.vip/",
+  Accept: "text/html,application/xhtml+xml,*/*",
+};
+async function getTextS5(url, ms = 12000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal, headers: S5_HDR });
+    note(url, r.ok ? "" : "HTTP " + r.status);
+    return r.ok ? await r.text() : null;
+  } catch (e) {
+    note(url, e && e.name === "AbortError" ? "Timed out" : "Could not connect");
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+function parseS5Cards(html) {
+  if (!html) return [];
+  const items = [], seen = new Set();
+  for (const m of html.matchAll(/<article\b[^>]*>([\s\S]*?)<\/article>/gi)) {
+    const blk = m[1];
+    const hm = blk.match(/href\s*=\s*["']https?:\/\/[^/"']+\/(movies|tvshows)\/([^/"'?#]+)\/?["']/i);
+    if (!hm) continue;
+    const typeSeg = hm[1].toLowerCase(), slug = hm[2];
+    if (!slug || /^(page|feed|wp-)/i.test(slug)) continue;
+    const normId = typeSeg + "/" + slug;
+    if (seen.has(normId)) continue;
+    seen.add(normId);
+    const tHtml = (blk.match(/<div\s+class="title"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) || blk.match(/<h3[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) || [])[1];
+    const imgM = (blk.match(/<img\b[^>]*>/i) || [])[0] || "";
+    const alt = (imgM.match(/\balt\s*=\s*["']([^"']+)["']/i) || [])[1] || "";
+    const title = stripTags(tHtml || alt || slug.replace(/-/g, " "));
+    if (!title) continue;
+    const posterRaw = (imgM.match(/\bdata-src\s*=\s*["']([^"']+)["']/i) || imgM.match(/\bsrc\s*=\s*["']([^"']+)["']/i) || [])[1] || "";
+    const poster = posterRaw && /^https?:\/\//i.test(posterRaw) && !posterRaw.startsWith("data:") ? unEntity(posterRaw) : "";
+    const year = (blk.match(/<span\s+class="year"[^>]*>(\d{4})<\/span>/i) || [])[1] || yearOf(title);
+    const series = typeSeg === "tvshows" || /\b(s\d{1,2}|season\s*\d+)\b/i.test(title);
+    items.push({ src: "s5", id: normId, path: normId, title, name: cleanName(title) || title, year, poster, kind: series ? "series" : "movie", lang: langOf(title), dub: isDub(title) });
+  }
+  return items;
+}
+const s5List = async (path = "/movies/", page = 1) => off("s5") ? { items: [], more: false } : (await cached("s5" + path + page, 15, async () => {
+  const cleanP = "/" + String(path || "/movies/").replace(/^\/+|\/+$/g, "") + "/";
+  const html = await getTextS5(E.S5_URL + cleanP + (page > 1 ? "page/" + page + "/" : ""));
+  if (!html) return null;
+  const items = parseS5Cards(html);
+  return { items, more: items.length >= 20 };
+})) || { items: [], more: false };
+const s5Search = (q) => (off("s5") || !q) ? Promise.resolve([]) : cached("s5q" + keyOf(q), 10, async () => parseS5Cards(await getTextS5(E.S5_URL + "/?s=" + enc(q))));
+async function s5Detail(rawId) {
+  if (off("s5") || !rawId) return null;
+  const norm = String(rawId).replace(/^https?:\/\/[^/]+/, "").replace(/^\/+|\/+$/g, "");
+  if (!norm) return null;
+  return cached("s5d" + norm, 20, async () => {
+    const cands = /^(movies|tvshows)\//i.test(norm) ? [norm] : ["movies/" + norm, "tvshows/" + norm];
+    let html = null, resolvedPath = norm;
+    for (const cand of cands) {
+      const body = await getTextS5(E.S5_URL + "/" + cand + "/");
+      if (body && /<h1[^>]*>/i.test(body)) { html = body; resolvedPath = cand; break; }
+    }
+    if (!html) return null;
+    const title = stripTags((html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1] || "") || resolvedPath;
+    const pm = (html.match(/<div\s+class="poster"[^>]*>[\s\S]*?<img\b[^>]*>/i) || [])[0] || "";
+    const posterRaw = (pm.match(/\bdata-src\s*=\s*["']([^"']+)["']/i) || pm.match(/\bsrc\s*=\s*["']([^"']+)["']/i) || [])[1] || "";
+    const poster = posterRaw && /^https?:\/\//i.test(posterRaw) ? unEntity(posterRaw) : "";
+    const descRaw = (html.match(/itemprop=["']description["'][^>]*>([\s\S]*?)<\/div>/i) || [])[1] || "";
+    const synopsis = stripTags(descRaw.replace(/<style\b[\s\S]*?<\/style>|<script\b[\s\S]*?<\/script>/gi, " ")).slice(0, 600);
+    const dld = unEntity((html.match(/https?:\/\/[^"'\s<>]+\/\?dldokan_play=[^"'\s<>]+/i) || [])[0] || "");
+    let sources = [];
+    if (dld && isSafePublicUrl(dld)) {
+      const ph = await getTextS5(dld);
+      const hm = ph && ph.match(/window\.__HLS_SOURCES\s*=\s*(\[[\s\S]*?\]);/);
+      if (hm) { try { sources = JSON.parse(hm[1]); } catch (e) {} }
+    }
+    const series = resolvedPath.startsWith("tvshows/") || /\b(s\d{1,2}|season\s*\d+)\b/i.test(title);
+    return { item: { src: "s5", id: resolvedPath, path: resolvedPath, title, name: cleanName(title) || title, year: yearOf(title), poster, kind: series ? "series" : "movie", lang: langOf(title), dub: isDub(title) }, synopsis, playerUrl: dld, sources };
+  });
+}
+
+let mhWorking = "";
+const S6_HDR = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  Referer: "https://moviehubbd.net/",
+  Accept: "application/json,text/html,*/*",
+};
+async function mhFetchJson(pathAndQuery, ms = 12000) {
+  const hosts = [mhWorking, E.S6_URL, ...MH_HOSTS].filter((v, i, a) => v && a.indexOf(v) === i);
+  for (const h of hosts) {
+    const j = await getJson(h + pathAndQuery, ms);
+    if (j) { mhWorking = h; return j; }
+  }
+  return null;
+}
+function fromS6(x) {
+  const slug = String(x.slug || x.id || "").trim();
+  const title = unEntity(String(x.title || slug)).replace(/\s*\|\s*$/, "").trim();
+  const langStr = Array.isArray(x.language) ? x.language.join(" ") : String(x.language || "");
+  const series = x.type === "series" || x.type === "tv" || /\b(s\d{1,2}|season\s*\d+|ep\s*\d+)\b/i.test(title);
+  return { src: "s6", id: slug, path: slug, title, name: cleanName(title) || title, year: String(x.releaseYear || yearOf(title) || ""), poster: x.posterPath && /^https?:\/\//i.test(x.posterPath) ? x.posterPath : "", kind: /\banime\b|\banimation\b/i.test(title) ? "anime" : series ? "series" : "movie", lang: langOf(langStr + " " + title), dub: isDub(langStr + " " + title) };
+}
+const s6List = async (apiPath = "/api/movies", page = 1) => off("s6") ? { items: [], more: false } : (await cached("s6" + apiPath + page, 15, async () => {
+  const sep = apiPath.includes("?") ? "&" : "?";
+  const j = await mhFetchJson(apiPath + sep + "page=" + page);
+  if (!j || !Array.isArray(j.data)) return null;
+  const items = j.data.map(fromS6).filter((it) => it.id);
+  return { items, more: items.length >= 20 };
+})) || { items: [], more: false };
+const s6Search = (q) => (off("s6") || !q) ? Promise.resolve([]) : cached("s6q" + keyOf(q), 10, async () => {
+  const j = await mhFetchJson("/api/search?q=" + enc(q));
+  return (j && j.data ? j.data : []).map(fromS6).filter((it) => it.id);
+});
+const s6Detail = (rawId) => {
+  if (off("s6") || !rawId) return Promise.resolve(null);
+  const slug = String(rawId).replace(/^https?:\/\/[^/]+/, "").replace(/^\/+|\/+$/g, "").replace(/^post\//i, "");
+  return slug ? cached("s6d" + slug, 15, async () => { const j = await mhFetchJson("/api/movies/" + enc(slug), 14000); return (j && j.data) || null; }) : Promise.resolve(null);
+};
+async function resolveS6InstantFile(fileUrlOrId) {
+  const clean = String(fileUrlOrId || "").trim();
+  const idMatch = clean.match(/\/(?:file|instant|stream)\/([A-Za-z0-9]{4,32})/) || clean.match(/^([A-Za-z0-9]{4,32})$/);
+  if (!idMatch) return { fileId: "", directUrl: "", pageUrl: isSafePublicUrl(clean) ? clean : "", mirrors: [] };
+  const fileId = idMatch[1];
+  const pageUrl = "https://new.driveshare.top/file/" + fileId;
+  return cached("s6inst" + fileId, 8, async () => {
+    let directUrl = "";
+    const mirrors = [];
+    const instHtml = await getText("https://new.driveshare.top/instant/" + fileId, 9000);
+    const gm = instHtml && instHtml.match(/https:\/\/video-downloads\.googleusercontent\.com\/[^\s"'<>\\]+/i);
+    if (gm && isSafePublicUrl(gm[0])) directUrl = gm[0];
+    if (!directUrl) {
+      const ph = await getText(pageUrl, 9000);
+      if (ph) {
+        for (const [label, re] of [["Gofile", /https:\/\/gofile\.io\/d\/[A-Za-z0-9]+/i], ["Vikingfile", /https:\/\/vikingfile\.com\/f\/[A-Za-z0-9]+/i], ["FilePress", /https:\/\/filebee\.live\/file\/[A-Za-z0-9]+/i]]) {
+          const mm = ph.match(re);
+          if (mm && isSafePublicUrl(mm[0])) mirrors.push({ name: label, url: mm[0] });
+        }
+      }
+    }
+    return { fileId, directUrl, pageUrl, mirrors };
+  });
+}
+
+async function resolveS4DirectTarget(filePageUrl) {
+  const clean = String(filePageUrl || "").trim();
+  if (!isSafePublicUrl(clean)) return { directUrl: "", pageUrl: "" };
+  let origin = "";
+  try {
+    const u = new URL(clean);
+    if (!/(?:^|\.)movienestbd\.[a-z]{2,}$/i.test(u.hostname) || !/^\/file\/[^/]+$/i.test(u.pathname)) return { directUrl: "", pageUrl: clean };
+    origin = u.origin;
+  } catch { return { directUrl: "", pageUrl: "" }; }
+  try {
+    const html = await getText(clean, 9000);
+    if (!html) return { directUrl: "", pageUrl: clean };
+    const fid = (html.match(/FILE_ID\s*=\s*["']([A-Za-z0-9_-]{8,64})["']/) || [])[1] || "";
+    const tok = (html.match(/DL_TOKEN\s*=\s*["']([A-Za-z0-9._-]{16,256})["']/) || [])[1] || "";
+    if (!fid || !tok) return { directUrl: "", pageUrl: clean };
+    const hdrs = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", Referer: clean };
+    try {
+      const tj = await fetch(`${origin}/file/${enc(fid)}/task?token=${enc(tok)}&_t=${Date.now()}`, { headers: hdrs }).then((r) => r.ok ? r.json() : null).catch(() => null);
+      if (tj && tj.status && tj.downloadLink && isSafePublicUrl(tj.downloadLink)) return { directUrl: tj.downloadLink, pageUrl: tj.downloadLink };
+    } catch {}
+    const dr = await fetch(`${origin}/file/${enc(fid)}/download?token=${enc(tok)}&mode=direct&_t=${Date.now()}`, { headers: hdrs, redirect: "manual" }).catch(() => null);
+    const loc = dr && dr.headers ? String(dr.headers.get("Location") || "").trim() : "";
+    if (dr && dr.body && dr.body.cancel) await dr.body.cancel().catch(() => {});
+    if (loc && isSafePublicUrl(loc)) return { directUrl: "", pageUrl: loc };
+    return { directUrl: "", pageUrl: clean };
+  } catch {
+    return { directUrl: "", pageUrl: clean };
+  }
+}
+
+let bdWorking = "";
+async function bdFetch(query) {
+  for (const b of [bdWorking].concat(BD_HOSTS).filter((v, i, a) => v && a.indexOf(v) === i)) {
+    const j = await getJson(b + "/wp-json/wp/v2/posts?" + query, 12000);
+    if (Array.isArray(j)) { bdWorking = b; return j; }
+  }
+  return null;
+}
+const stripTags = (h) => unEntity(String(h || "").replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+function bdRead(o) {
+  const raw = stripTags((o.title && o.title.rendered) || "");
+  if (!raw || /zip/i.test(raw)) return null;
+  const html = (o.content && o.content.rendered) || "";
+  const m = raw.match(/^(.*?)[\s(\[]*\b((?:19|20)\d\d)\b/);
+  const files = [];
+  let quality = "HD", size = "";
+  for (const hm of html.matchAll(/<(?:h[1-6]|p|div|li|strong)\b[^>]*>([\s\S]*?)<\/(?:h[1-6]|p|div|li|strong)>/gi)) {
+    const inner = hm[1], text = stripTags(inner);
+    const qm = text.match(/\b(2160p|4k|1080p|720p|480p|360p)\b/i);
+    if (qm && (/download|1\s*click|web-?dl|mb|gb/i.test(text) || inner.includes("<a"))) {
+      quality = /4k/i.test(qm[1]) ? "2160p" : qm[1].toLowerCase();
+      const sm = (text.split(qm[1])[1] || text).match(/(\d+(?:\.\d+)?)\s*(gb|mb)/i);
+      if (sm) size = sm[1] + " " + sm[2].toUpperCase();
+    }
+    const links = [...inner.matchAll(/<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/gi)].map((x) => unEntity(x[1]));
+    for (const u of links) {
+      const low = String(u || "").toLowerCase();
+      if (low.startsWith("https://") && !low.includes(".zip") && (low.includes("instant.xdl.") || (/1\s*click/i.test(text) && !low.includes("new.xdl.")))) {
+        if (!files.some((f) => f.url === u)) files.push({ quality, size, url: u });
+      }
+    }
+  }
+  if (!files.length) return null;
+  const img = (html.match(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/i) || [])[1] || "";
+  return { src: "s3", id: String(o.id), path: String(o.id), title: raw, name: cleanName((m && m[1]) || raw), year: m ? m[2] : "", poster: img, kind: /\b(web\s*series|season|s\d{1,2}\b)/i.test(raw) ? "series" : "movie", lang: langOf(raw), dub: isDub(raw), files };
+}
+const s3Detail = async (id) => (off("s3") || !/^\d+$/.test(id)) ? null : ((await bdFetch("include=" + id + "&_fields=id,slug,title,date,categories,content")) || []).map(bdRead)[0] || null;
+const s3Search = async (q) => off("s3") || !q ? [] : ((await bdFetch("per_page=16&search=" + enc(q) + "&_fields=id,slug,title,date,categories,content")) || []).map(bdRead).filter(Boolean);
+
+function flight(h) {
+  let data = "";
+  for (const m of String(h || "").matchAll(/self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)/g)) { try { data += JSON.parse('"' + m[1] + '"'); } catch (e) {} }
+  return data;
+}
+function balanced(data, start) {
+  let depth = 0, inStr = false, k = start;
+  for (; k < data.length; k++) {
+    const ch = data[k];
+    if (inStr) { if (ch === "\\") k++; else if (ch === '"') inStr = false; continue; }
+    if (ch === '"') inStr = true; else if (ch === "[" || ch === "{") depth++; else if ((ch === "]" || ch === "}") && --depth === 0) break;
+  }
+  return k;
+}
+const RT_PLAYERS = [
+  ["vidaraUrl", "vidaraMultiUrl", (id) => "https://vidara.to/e/" + id],
+  ["streamoriginUrl", "streamoriginMultiUrl", (id) => "https://embedorigin.cc/e/" + id],
+  ["filemoonUrl", "multiLinksDl", (id) => "https://bysewihe.com/e/" + id],
+  ["abyssUrl", "abyssMultiUrl", (id) => "https://abyss.rtally.xyz/?v=" + id],
+];
+async function rtPost(slug) {
+  if (off("rt")) return null;
+  return cached("rtp" + slug, 30, async () => {
+    const data = flight(await getText(RT_BASE + "/post/" + enc(slug)));
+    let i = data.indexOf('"post":{');
+    while (i >= 0) {
+      const j = i + 7, k = balanced(data, j);
+      try { const o = JSON.parse(data.slice(j, k + 1)); if (o.slug && o.slug.current === slug) return o; } catch (e) {}
+      i = data.indexOf('"post":{', k);
+    }
+    return null;
+  });
+}
+
+function parseResNum(q) { const m = String(q || "").match(/\d{3,4}/); return m ? parseInt(m[0], 10) : 0; }
+function mergeEpGroup(epMap, entry) {
+  const se = Number(entry.season) || 1, ep = Number(entry.episode) || 1, key = se + ":" + ep;
+  let target = epMap.get(key);
+  if (!target) {
+    target = { season: se, episode: ep, title: entry.title || ("Episode " + ep), streams: [], downloads: [] };
+    epMap.set(key, target);
+  }
+  for (const dl of entry.downloads || []) {
+    if (dl.url && !target.downloads.some((x) => x.src === dl.src && x.url === dl.url)) target.downloads.push(dl);
+  }
+  for (const st of entry.streams || []) {
+    if (st.url && !target.streams.some((x) => x.src === st.src && x.url === st.url)) target.streams.push(st);
+  }
+  target.downloads.sort((a, b) => (a.format === "PAGE" ? 1 : 0) - (b.format === "PAGE" ? 1 : 0) || parseResNum(b.quality) - parseResNum(a.quality));
+  target.streams.sort((a, b) => parseResNum(b.quality) - parseResNum(a.quality));
+}
+
+function addS2StreamList(list, downloadOptions, streamOptions, se, ep, itemLang = "") {
+  const seen = new Set();
+  for (const st of list || []) {
+    const u = String((st && st.url) || "").trim();
+    if (!u || !isSafePublicUrl(u) || seen.has(u)) continue;
+    seen.add(u);
+    const q = st.quality || st.label || "HD";
+    const lang = st.lang || st.language || itemLang || "";
+    if (/\.m3u8(\?|$)/i.test(u)) {
+      streamOptions.push({ id: `s2_st_${se || 0}_${ep || 0}_${streamOptions.length}`, src: "s2", serverName: SERVER_NAMES.s2, label: q + " HLS Stream", type: "hls", quality: q, language: lang, url: u, season: se, episode: ep });
+    } else {
+      streamOptions.push({ id: `s2_mp4_${se || 0}_${ep || 0}_${streamOptions.length}`, src: "s2", serverName: SERVER_NAMES.s2, label: q + " (MP4)", type: "mp4", quality: q, language: lang, url: u, season: se, episode: ep });
+      downloadOptions.push({ id: `s2_dl_${se || 0}_${ep || 0}_${downloadOptions.length}`, src: "s2", serverName: SERVER_NAMES.s2, label: q + " MP4", quality: q, format: "MP4", size: st.size || "", language: lang, url: u, verified: true, season: se, episode: ep });
+    }
+  }
+}
+
+async function resolveS2Worker(s2Path, d, epMap, seasonMap, downloadOptions, streamOptions, wantedSe = 1, onlyEp = 0) {
+  const s2It = fromS2({ title: d.title, path: s2Path, poster: d.poster });
+  const rawEps = (d.episodes || []).filter((e) => e && Number(e.episode) > 0);
+  if (!rawEps.length || (d.streams || []).length > 0) {
+    const qStreams = rawEps.length ? [] : await within(s2Qualities(s2Path, 0, 0), 8000, []);
+    addS2StreamList([...(qStreams || []), ...(d.streams || [])], downloadOptions, streamOptions, undefined, undefined, s2It.lang);
+  }
+  if (rawEps.length) {
+    for (const e of rawEps) {
+      const se = Number(e.season) || 1;
+      seasonMap.set(se, (seasonMap.get(se) || 0) + 1);
+    }
+    const seMatches = rawEps.filter((e) => (Number(e.season) || 1) === wantedSe);
+    const pool = seMatches.length ? seMatches : rawEps;
+    const picked = onlyEp > 0 ? pool.filter((e) => Number(e.episode) === onlyEp) : pool.slice(0, 3);
+    const targets = picked.length > 0 ? picked : (onlyEp > 0 ? [{ season: wantedSe, episode: onlyEp, title: "Episode " + onlyEp, streams: [] }] : []);
+    await Promise.all(targets.map(async (ep) => {
+      const seNum = Number(ep.season) || wantedSe, epNum = Number(ep.episode) || onlyEp || 1;
+      let epSt = ep.streams || [];
+      if (!epSt.length) epSt = await within(s2Qualities(s2Path, seNum, epNum), 8000, []);
+      const epDls = [], epSts = [];
+      addS2StreamList(epSt, epDls, epSts, seNum, epNum, s2It.lang);
+      if (epDls.length || epSts.length) {
+        mergeEpGroup(epMap, { season: seNum, episode: epNum, title: ep.title || ("Episode " + epNum), streams: epSts, downloads: epDls });
+      }
+    }));
+  }
+  return s2It;
+}
+
+async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint = "movie") {
+  const downloadOptions = [], s4PageDownloads = [], streamOptions = [], audioList = [];
+  const episodeMap = new Map(), seasonMap = new Map();
+  let item = { src, id, path: id, title: nameHint || id, name: cleanName(nameHint || id), year: yearHint, poster: "", kind: kindHint, lang: "", dub: false };
+  let synopsis = "";
+
+  if (src === "s1") {
+    const d = await within(s1Detail(id, seasonOf(nameHint) || 0), 14000);
+    if (d) {
+      item = d.item;
+      synopsis = d.synopsis || "";
+      audioList.push(...(d.dubLanguages || []));
+      for (const s of d.seasons || []) if (Number(s.se) > 0) seasonMap.set(Number(s.se), Math.max(seasonMap.get(Number(s.se)) || 0, Number(s.maxEp) || 0));
+      for (const f of d.files || []) {
+        if (!isSafePublicUrl(f.url)) continue;
+        const l = f.language || item.lang || "";
+        downloadOptions.push({ id: `s1_dl_${downloadOptions.length}`, src: "s1", serverName: SERVER_NAMES.s1, quality: f.quality, format: f.format || "MP4", size: f.size || "", language: l, dub: f.dub, url: f.url, verified: true });
+        streamOptions.push({ id: `s1_st_${streamOptions.length}`, src: "s1", serverName: SERVER_NAMES.s1, type: "mp4", quality: f.quality, language: l, url: f.url });
+      }
+      for (const ep of d.episodes || []) {
+        mergeEpGroup(episodeMap, {
+          season: ep.season,
+          episode: ep.episode,
+          title: ep.title,
+          downloads: ep.files.filter((f) => isSafePublicUrl(f.url)).map((f, i) => ({ id: `s1_ep_dl_${ep.season}_${ep.episode}_${i}`, src: "s1", serverName: SERVER_NAMES.s1, quality: f.quality, format: f.format || "MP4", size: f.size || "", language: f.language || item.lang || "", dub: f.dub, url: f.url, verified: true, season: ep.season, episode: ep.episode })),
+          streams: ep.files.filter((f) => isSafePublicUrl(f.url)).map((f, i) => ({ id: `s1_ep_st_${ep.season}_${ep.episode}_${i}`, src: "s1", serverName: SERVER_NAMES.s1, type: "mp4", quality: f.quality, language: f.language || item.lang || "", url: f.url, season: ep.season, episode: ep.episode })),
+        });
+      }
+    }
+  } else if (src === "s2") {
+    const d = await within(s2Detail(id), 15000);
+    if (d) {
+      item = await resolveS2Worker(id, d, episodeMap, seasonMap, downloadOptions, streamOptions, seasonOf(nameHint) || 1);
+      synopsis = d.synopsis || "";
+    }
+  } else if (src === "s3") {
+    const it = await within(s3Detail(id), 12000);
+    if (it) {
+      item = it;
+      for (const f of it.files) if (isSafePublicUrl(f.url)) downloadOptions.push({ src: "s3", serverName: SERVER_NAMES.s3, quality: f.quality, format: "MP4", size: f.size, language: it.lang, url: f.url, verified: true });
+    }
+  } else if (src === "s4") {
+    const d = await within(s4Detail(id), 12000);
+    if (d && d.item) {
+      item = fromS4(d.item);
+      synopsis = d.synopsis || "";
+      if (Array.isArray(d.audio)) audioList.push(...d.audio.filter(Boolean));
+      for (const st of d.streams || []) {
+        if (st.url && isSafePublicUrl(st.url)) streamOptions.push({ src: "s4", serverName: SERVER_NAMES.s4, type: st.type === "hls" ? "hls" : "embed", quality: st.quality || "HD", language: st.language || item.lang, url: st.url });
+        if (st.download && isSafePublicUrl(st.download)) s4PageDownloads.push({ src: "s4", serverName: SERVER_NAMES.s4, quality: st.quality || "HD", format: "PAGE", size: st.size || "", language: st.language || item.lang, url: st.download });
+      }
+      for (const dl of d.downloads || []) {
+        const u = dl.page_url || dl.url;
+        if (u && isSafePublicUrl(u) && !s4PageDownloads.some((x) => x.url === u)) s4PageDownloads.push({ src: "s4", serverName: SERVER_NAMES.s4, quality: dl.quality || "HD", format: "PAGE", size: dl.size || "", language: dl.language || item.lang, url: u });
+      }
+      for (const ep of (d.episodes || []).slice(0, 24)) {
+        const seNum = ep.season || 1, epNum = ep.episode || 1;
+        seasonMap.set(seNum, Math.max(seasonMap.get(seNum) || 0, epNum));
+        const raw = [...(ep.streams || [])];
+        if (!raw.length && ep.player) raw.push({ url: ep.player, quality: "HD", type: "embed" });
+        mergeEpGroup(episodeMap, {
+          season: seNum,
+          episode: epNum,
+          title: ep.title || ("Episode " + epNum),
+          streams: raw.filter((st) => st.url && isSafePublicUrl(st.url)).map((st, idx) => ({ id: `s4_ep_st_${seNum}_${epNum}_${idx}`, src: "s4", serverName: SERVER_NAMES.s4, type: st.type === "hls" ? "hls" : "embed", quality: st.quality || "HD", language: st.language || item.lang, url: st.url, season: seNum, episode: epNum })),
+          downloads: raw.filter((st) => st.download && isSafePublicUrl(st.download)).map((st, idx) => ({ id: `s4_ep_dl_${seNum}_${epNum}_${idx}`, src: "s4", serverName: SERVER_NAMES.s4, quality: st.quality || "HD", format: "PAGE", size: st.size || "", language: st.language || item.lang, url: st.download, season: seNum, episode: epNum })),
+        });
+      }
+    }
+  } else if (src === "s5") {
+    const d = await within(s5Detail(id), 14000);
+    if (d) {
+      item = d.item;
+      synopsis = d.synopsis || "";
+      for (const s of d.sources || []) {
+        const u = String(s.url || "").trim();
+        if (!isSafePublicUrl(u)) continue;
+        const fmt = (s.t || (u.includes(".mkv") ? "MKV" : u.includes(".m3u8") ? "HLS" : "MP4")).toUpperCase();
+        if (fmt === "HLS" || /\.m3u8(\?|$)/i.test(u)) streamOptions.push({ src: "s5", serverName: SERVER_NAMES.s5, type: "hls", quality: s.q || "HD", language: item.lang, url: u });
+        else {
+          downloadOptions.push({ src: "s5", serverName: SERVER_NAMES.s5, quality: s.q || "HD", format: fmt, size: "", language: item.lang, url: u, verified: true });
+          if (fmt === "MP4") streamOptions.push({ src: "s5", serverName: SERVER_NAMES.s5, type: "mp4", quality: s.q || "HD", language: item.lang, url: u });
+        }
+      }
+      if (d.playerUrl && isSafePublicUrl(d.playerUrl) && !streamOptions.length) {
+        streamOptions.push({ src: "s5", serverName: SERVER_NAMES.s5, type: "embed", quality: "HD Embed", language: item.lang, url: d.playerUrl });
+      }
+    }
+  } else if (src === "s6") {
+    const d = await within(s6Detail(id), 14000);
+    if (d) {
+      item = fromS6(d);
+      synopsis = stripTags(d.overview || "").slice(0, 650);
+      if (Array.isArray(d.language)) audioList.push(...d.language.filter(Boolean));
+      for (const sv of d.servers || []) {
+        if (sv && sv.url && isSafePublicUrl(sv.url)) streamOptions.push({ src: "s6", serverName: SERVER_NAMES.s6, type: /\.m3u8(\?|$)/i.test(sv.url) ? "hls" : "embed", quality: "HD Embed", language: item.lang, url: sv.url });
+      }
+      const dlHits = await Promise.all(((d.downloadLinks || []).filter((dl) => dl && !dl.is_uploading && dl.url && isSafePublicUrl(dl.url)).slice(0, 8)).map(async (dl) => ({ dl, inst: await resolveS6InstantFile(dl.url) })));
+      for (const { dl, inst } of dlHits) {
+        const u = inst.directUrl || (inst.mirrors[0] && inst.mirrors[0].url) || inst.pageUrl || dl.url;
+        if (u && isSafePublicUrl(u)) downloadOptions.push({ src: "s6", serverName: SERVER_NAMES.s6, quality: dl.quality || "HD", format: inst.directUrl ? "MKV" : "PAGE", size: dl.size || "", language: dl.language || item.lang, url: u, verified: !!inst.directUrl });
+      }
+    }
+  } else if (src === "rt") {
+    const o = await within(rtPost(id), 12000);
+    if (o) {
+      item = { src: "rt", id, path: id, title: o.title || id, name: cleanName(o.title || id), year: yearHint, poster: "", kind: kindHint, lang: "", dub: false };
+      synopsis = o.description || "";
+      for (const [single, , urlFn] of RT_PLAYERS) {
+        if (o[single] && o[single] !== "null") streamOptions.push({ src: "rt", serverName: SERVER_NAMES.rt, type: "embed", quality: "Web Embed", url: urlFn(String(o[single])) });
+      }
+    }
+  }
+
+  // Twin fallback / download enrichment across S1, S2, S3, S5, and S6 in parallel
+  if (item.name) {
+    const [s1Hits, s3Hits, s2Hits, s5Hits, s6Hits] = await Promise.all([
+      src !== "s1" ? within(s1Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
+      src !== "s3" && item.kind === "movie" ? within(s3Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
+      src !== "s2" ? within(s2Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
+      src !== "s5" ? within(s5Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
+      src !== "s6" ? within(s6Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
+    ]);
+    await Promise.all([
+      (async () => {
+        const s1Match = s1Hits.find((h) => keyOf(noSeason(h.name)) === keyOf(noSeason(item.name)));
+        if (!s1Match) return;
+        const s1d = await within(s1Detail(s1Match.path, seasonOf(item.title) || 0), 9000);
+        if (!s1d) return;
+        if (!item.poster && s1d.item.poster) item.poster = s1d.item.poster;
+        audioList.push(...(s1d.dubLanguages || []));
+        for (const s of s1d.seasons || []) if (Number(s.se) > 0) seasonMap.set(Number(s.se), Math.max(seasonMap.get(Number(s.se)) || 0, Number(s.maxEp) || 0));
+        for (const f of s1d.files || []) {
+          if (!isSafePublicUrl(f.url)) continue;
+          const l = f.language || s1d.item.lang || "";
+          downloadOptions.push({ id: `s1_t_dl_${downloadOptions.length}`, src: "s1", serverName: SERVER_NAMES.s1, quality: f.quality, format: f.format || "MP4", size: f.size || "", language: l, dub: f.dub, url: f.url, verified: true });
+          streamOptions.push({ id: `s1_t_st_${streamOptions.length}`, src: "s1", serverName: SERVER_NAMES.s1, type: "mp4", quality: f.quality, language: l, url: f.url });
+        }
+        for (const ep of s1d.episodes || []) {
+          mergeEpGroup(episodeMap, {
+            season: ep.season,
+            episode: ep.episode,
+            title: ep.title,
+            downloads: ep.files.filter((f) => isSafePublicUrl(f.url)).map((f, i) => ({ id: `s1_t_ep_dl_${ep.season}_${ep.episode}_${i}`, src: "s1", serverName: SERVER_NAMES.s1, quality: f.quality, format: f.format || "MP4", size: f.size || "", language: f.language || s1d.item.lang || "", dub: f.dub, url: f.url, verified: true, season: ep.season, episode: ep.episode })),
+            streams: ep.files.filter((f) => isSafePublicUrl(f.url)).map((f, i) => ({ id: `s1_t_ep_st_${ep.season}_${ep.episode}_${i}`, src: "s1", serverName: SERVER_NAMES.s1, type: "mp4", quality: f.quality, language: f.language || s1d.item.lang || "", url: f.url, season: ep.season, episode: ep.episode })),
+          });
+        }
+      })(),
+      (async () => {
+        const s3Match = s3Hits.find((h) => keyOf(h.name) === keyOf(item.name));
+        if (s3Match) for (const f of s3Match.files) if (isSafePublicUrl(f.url)) downloadOptions.push({ src: "s3", serverName: SERVER_NAMES.s3, quality: f.quality, format: "MP4", size: f.size, language: s3Match.lang, url: f.url, verified: true });
+      })(),
+      (async () => {
+        const s2Match = s2Hits.find((h) => keyOf(noSeason(h.name)) === keyOf(noSeason(item.name)));
+        if (!s2Match) return;
+        const s2d = await within(s2Detail(s2Match.path), 9000);
+        if (s2d) await resolveS2Worker(s2Match.path, s2d, episodeMap, seasonMap, downloadOptions, streamOptions, seasonOf(item.title) || 1);
+      })(),
+      (async () => {
+        const s5Match = s5Hits.find((h) => keyOf(h.name) === keyOf(item.name));
+        if (!s5Match) return;
+        const s5d = await within(s5Detail(s5Match.path), 9000);
+        if (!s5d) return;
+        for (const s of s5d.sources || []) {
+          const u = String(s.url || "").trim();
+          if (!isSafePublicUrl(u)) continue;
+          const fmt = (s.t || (u.includes(".mkv") ? "MKV" : u.includes(".m3u8") ? "HLS" : "MP4")).toUpperCase();
+          if (fmt === "HLS" || /\.m3u8(\?|$)/i.test(u)) streamOptions.push({ src: "s5", serverName: SERVER_NAMES.s5, type: "hls", quality: s.q || "HD", language: s5d.item.lang, url: u });
+          else downloadOptions.push({ src: "s5", serverName: SERVER_NAMES.s5, quality: s.q || "HD", format: fmt, size: "", language: s5d.item.lang, url: u, verified: true });
+        }
+        if (s5d.playerUrl && isSafePublicUrl(s5d.playerUrl)) streamOptions.push({ src: "s5", serverName: SERVER_NAMES.s5, type: "embed", quality: "HD Embed", language: s5d.item.lang, url: s5d.playerUrl });
+      })(),
+      (async () => {
+        const s6Match = s6Hits.find((h) => keyOf(h.name) === keyOf(item.name));
+        if (!s6Match) return;
+        const s6d = await within(s6Detail(s6Match.id), 9000);
+        if (!s6d) return;
+        for (const sv of s6d.servers || []) if (sv && sv.url && isSafePublicUrl(sv.url)) streamOptions.push({ src: "s6", serverName: SERVER_NAMES.s6, type: /\.m3u8(\?|$)/i.test(sv.url) ? "hls" : "embed", quality: "HD Embed", url: sv.url });
+        const dlHits = await Promise.all(((s6d.downloadLinks || []).filter((dl) => dl && !dl.is_uploading && dl.url && isSafePublicUrl(dl.url)).slice(0, 6)).map(async (dl) => ({ dl, inst: await resolveS6InstantFile(dl.url) })));
+        for (const { dl, inst } of dlHits) {
+          const u = inst.directUrl || (inst.mirrors[0] && inst.mirrors[0].url) || inst.pageUrl || dl.url;
+          if (u && isSafePublicUrl(u)) downloadOptions.push({ src: "s6", serverName: SERVER_NAMES.s6, quality: dl.quality || "HD", format: inst.directUrl ? "MKV" : "PAGE", size: dl.size || "", language: dl.language || "", url: u, verified: !!inst.directUrl });
+        }
+      })(),
+    ]);
+  }
+
+  const episodes = [...episodeMap.values()].sort((a, b) => a.season - b.season || a.episode - b.episode);
+  for (const ep of episodes) seasonMap.set(ep.season, Math.max(seasonMap.get(ep.season) || 0, ep.episode));
+  const seasons = [...seasonMap.entries()].filter(([se]) => se > 0).sort((a, b) => a[0] - b[0]).map(([season, episodeCount]) => ({ season, episodeCount }));
+
+  const hasDirectFiles = downloadOptions.some((d) => d.format !== "PAGE") || episodes.some((e) => e.downloads.some((d) => d.format !== "PAGE"));
+  if (!hasDirectFiles && s4PageDownloads.length > 0) downloadOptions.push(...s4PageDownloads);
+  downloadOptions.sort((a, b) => (a.format === "PAGE" ? 1 : 0) - (b.format === "PAGE" ? 1 : 0) || parseResNum(b.quality) - parseResNum(a.quality));
+
+  const allDls = [...downloadOptions, ...episodes.flatMap((e) => e.downloads)];
+  const allSts = [...streamOptions, ...episodes.flatMap((e) => e.streams)];
+
+  return {
+    ok: true,
+    item,
+    synopsis,
+    qualities: [...new Set([...allDls.map((d) => d.quality), ...allSts.map((s) => s.quality)].filter(Boolean))],
+    languages: [...new Set([item.lang, ...audioList, ...allDls.map((d) => d.language), ...allSts.map((s) => s.language)].filter(Boolean))],
+    downloadOptions,
+    streamOptions,
+    episodes,
+    seasons: seasons.length > 0 ? seasons : undefined,
+  };
+}
+
+async function resolveUniversalEpisodeWorker(src, id, se, ep, nameHint = "") {
+  const seNum = Math.max(1, Number(se) || 1), epNum = Math.max(1, Number(ep) || 1);
+  const baseName = nameHint || cleanName(id.replace(/-[A-Za-z0-9]{8,}$/, "").replace(/[-_]+/g, " ").trim());
+  const epMap = new Map();
+  const [s1Hits, s2Hits] = await Promise.all([
+    src !== "s1" && baseName ? within(s1Search(noSeason(baseName)), 7000, []) : Promise.resolve([]),
+    src !== "s2" && baseName ? within(s2Search(noSeason(baseName)), 7000, []) : Promise.resolve([]),
+  ]);
+  const s1Id = src === "s1" ? id : ((s1Hits.find((h) => keyOf(noSeason(h.name)) === keyOf(noSeason(baseName))) || {}).path || "");
+  const s2Id = src === "s2" ? id : ((s2Hits.find((h) => keyOf(noSeason(h.name)) === keyOf(noSeason(baseName))) || {}).path || "");
+  await Promise.all([
+    s1Id ? (async () => {
+      const d = await within(s1Detail(s1Id, seNum, epNum), 10000);
+      const match = d && d.episodes && (d.episodes.find((e) => e.season === seNum && e.episode === epNum) || d.episodes[0]);
+      if (d && match) {
+        mergeEpGroup(epMap, {
+          season: seNum,
+          episode: epNum,
+          title: match.title,
+          downloads: match.files.filter((f) => isSafePublicUrl(f.url)).map((f, i) => ({ id: `s1_od_dl_${seNum}_${epNum}_${i}`, src: "s1", serverName: SERVER_NAMES.s1, quality: f.quality, format: f.format || "MP4", size: f.size || "", language: f.language || d.item.lang || "", dub: f.dub, url: f.url, verified: true, season: seNum, episode: epNum })),
+          streams: match.files.filter((f) => isSafePublicUrl(f.url)).map((f, i) => ({ id: `s1_od_st_${seNum}_${epNum}_${i}`, src: "s1", serverName: SERVER_NAMES.s1, type: "mp4", quality: f.quality, language: f.language || d.item.lang || "", url: f.url, season: seNum, episode: epNum })),
+        });
+      }
+    })() : Promise.resolve(),
+    s2Id ? (async () => {
+      const d = await within(s2Detail(s2Id), 9000);
+      if (d) await resolveS2Worker(s2Id, d, epMap, new Map(), [], [], seNum, epNum);
+    })() : Promise.resolve(),
+  ]);
+  return { ok: true, episode: epMap.get(seNum + ":" + epNum) || { season: seNum, episode: epNum, title: `Season ${seNum} Episode ${epNum}`, streams: [], downloads: [] } };
+}
+
+function interleave(...lists) {
+  const out = [];
+  const max = Math.max(0, ...lists.map((l) => (l || []).length));
+  for (let i = 0; i < max; i++) for (const l of lists) if (l && i < l.length) out.push(l[i]);
+  return out;
+}
+
+function merge(...lists) {
+  const out = new Map();
+  for (const list of lists) for (const it of list || []) {
+    const k = matchKey(it);
+    if (!out.has(k)) out.set(k, { ...it, also: [] });
+    else out.get(k).also.push({ src: it.src, id: it.id, path: it.path });
+  }
+  return [...out.values()];
+}
+
+const TTL = { "/home": 900, "/list": 900, "/search": 600, "/detail": 1200, "/play": 600, "/tv": 3600 };
+const num = (v, d, max) => Math.min(max, Math.max(1, parseInt(v, 10) || d));
+const ROUTES = {
+  async "/home"(q) {
+    const f = q.get("src") || "";
+    const [s1, a, s5, s6, b, c] = await Promise.all([
+      !f || f === "s1" ? within(s1Home(), 9000, []) : Promise.resolve([]),
+      !f || f === "s2" ? s2Home() : Promise.resolve([]),
+      !f || f === "s5" ? s5List("/movies/", 1) : Promise.resolve({ items: [] }),
+      !f || f === "s6" ? s6List("/api/movies", 1) : Promise.resolve({ items: [] }),
+      !f || f === "s4" ? s4List("/home", 1) : Promise.resolve({ items: [] }),
+      !f || f === "s3" ? within(bdFetch("per_page=16&_fields=id,slug,title,date,categories,content").then((r) => (r || []).map(bdRead).filter(Boolean)), 8000, []) : Promise.resolve([]),
+    ]);
+    return { ok: true, sections: [{ id: "new", title: "Latest Updates", items: merge(interleave(a, s1, s5.items, s6.items, b.items, c)).slice(0, 48) }] };
+  },
+  async "/list"(q) {
+    const f = q.get("src") || "";
+    const cat = String(q.get("cat") || "new");
+    const page = num(q.get("page"), 1, 5000);
+    const [s1, a, s5, s6, b] = await Promise.all([
+      !f || f === "s1" ? within(s1List(cat, page), 9000, { items: [] }) : Promise.resolve({ items: [] }),
+      !f || f === "s2" ? s2List(page) : Promise.resolve({ items: [] }),
+      !f || f === "s5" ? s5List("/movies/", page) : Promise.resolve({ items: [] }),
+      !f || f === "s6" ? s6List("/api/movies", page) : Promise.resolve({ items: [] }),
+      !f || f === "s4" ? s4List("/home", page) : Promise.resolve({ items: [] }),
+    ]);
+    return { ok: true, cat, page, items: merge(interleave(a.items, s1.items, s5.items, s6.items, b.items)) };
+  },
+  async "/search"(q) {
+    const f = q.get("src") || "";
+    const text = String(q.get("q") || "").trim().slice(0, 80);
+    if (text.length < 2) return { ok: true, q: text, items: [] };
+    const [s1Hits, a, s5Hits, s6Hits, b, d] = await Promise.all([
+      !f || f === "s1" ? within(s1Search(text), 9000, []) : Promise.resolve([]),
+      !f || f === "s2" ? s2Search(text) : Promise.resolve([]),
+      !f || f === "s5" ? s5Search(text) : Promise.resolve([]),
+      !f || f === "s6" ? s6Search(text) : Promise.resolve([]),
+      !f || f === "s4" ? s4Search(text) : Promise.resolve([]),
+      !f || f === "s3" ? within(s3Search(text), 8000, []) : Promise.resolve([]),
+    ]);
+    return { ok: true, q: text, items: merge(interleave(a, s1Hits, s5Hits, s6Hits, b, d)) };
+  },
+  async "/detail"(q) {
+    const src = String(q.get("src") || ""), id = String(q.get("id") || "");
+    if (!id) return { ok: false, error: "id is needed" };
+    if (src === "s1") {
+      const d = await within(s1Detail(id), 14000);
+      if (!d) return { ok: false, error: "Not found" };
+      return { ok: true, src, id, item: d.item, synopsis: d.synopsis || "", subtitles: d.subtitles || [], play: { type: "file", streams: d.files, episodes: d.episodes }, download: { type: "file", files: d.files } };
+    }
+    if (src === "s2") {
+      const d = await within(s2Detail(id), 18000);
+      if (!d) return { ok: false, error: "Not found" };
+      return { ok: true, src, item: fromS2({ title: d.title, path: id, poster: d.poster }), synopsis: d.synopsis || "", play: { type: "file", streams: d.streams || [], episodes: d.episodes || [], more: "/play?id=" + enc(id) }, download: { type: "file" } };
+    }
+    if (src === "s3") {
+      const it = await within(s3Detail(id), 12000);
+      if (!it) return { ok: false, error: "Not found" };
+      return { ok: true, src, item: it, download: { type: "file", files: it.files } };
+    }
+    if (src === "s4") {
+      const d = await within(s4Detail(id), 15000);
+      if (!d || !d.item) return { ok: false, error: "Not found" };
+      return { ok: true, src, item: fromS4(d.item), synopsis: d.synopsis || "", play: { type: "app", provider: "movienestbd", path: id } };
+    }
+    if (src === "s5") {
+      const d = await within(s5Detail(id), 14000);
+      if (!d) return { ok: false, error: "Not found" };
+      return { ok: true, src, item: d.item, synopsis: d.synopsis || "", play: { type: "embed", url: d.playerUrl, streams: d.sources }, download: { type: "file", files: d.sources } };
+    }
+    if (src === "s6") {
+      const d = await within(s6Detail(id), 14000);
+      if (!d) return { ok: false, error: "Not found" };
+      const files = await Promise.all(((d.downloadLinks || []).filter((dl) => dl && !dl.is_uploading && dl.url && isSafePublicUrl(dl.url)).slice(0, 8)).map(async (dl) => {
+        const inst = await resolveS6InstantFile(dl.url);
+        return { quality: dl.quality || "HD", size: dl.size || "", format: inst.directUrl ? "MKV" : "PAGE", url: inst.directUrl || (inst.mirrors[0] && inst.mirrors[0].url) || inst.pageUrl || dl.url };
+      }));
+      return { ok: true, src, item: fromS6(d), synopsis: stripTags(d.overview || "").slice(0, 650), play: { type: "embed", streams: d.servers || [] }, download: { type: "file", files } };
+    }
+    if (src === "rt") {
+      const o = await within(rtPost(id), 12000);
+      if (!o) return { ok: false, error: "Not found" };
+      return { ok: true, src, item: { src: "rt", id, path: id, title: o.title || id }, play: { type: "embed", links: [] } };
+    }
+    return { ok: false, error: "src must be s1, s2, s3, s4, s5, s6 or rt" };
+  },
+  async "/tv"() {
+    if (off("tv")) return { ok: true, count: 0, channels: [], off: true };
+    const parseM3u = (txt, group) => {
+      const out = []; let cur = null;
+      for (const l0 of String(txt || "").split(/\r?\n/)) {
+        const l = l0.trim();
+        if (l.startsWith("#EXTINF")) cur = { name: l.slice(l.lastIndexOf(",") + 1).trim(), logo: (l.match(/tvg-logo="([^"]*)"/) || [])[1] || "", group };
+        else if (l && !l.startsWith("#") && cur) { cur.url = l; out.push(cur); cur = null; }
+      }
+      return out;
+    };
+    const [m3us, mhHtml] = await Promise.all([
+      Promise.all([["tv_channels.m3u", "Bangladesh"], ["tv_bdxi.m3u", "More Channels"], ["tv_more.m3u", "International"]].map(async ([f, g]) => parseM3u(await getText(E.TV_BASE + f, 8000), g))),
+      within(getText("https://livetv.moviehubbd.com/", 8000), 8500, ""),
+    ]);
+    const mh = [];
+    if (mhHtml) {
+      const lf = flight(mhHtml);
+      for (const m of lf.matchAll(/"name":"([^"]+)","logo":"([^"]*)","category":"([^"]*)","streams":\[([^\]]+)\]/g)) {
+        const um = m[4].match(/"url":"(https:[^"]+\.m3u8[^"]*)"/i);
+        if (um && isSafePublicUrl(um[1])) mh.push({ name: unEntity(m[1]).trim(), logo: isSafePublicUrl(m[2]) ? m[2] : "", group: m[3] || "MovieHubBD Live", url: um[1] });
+      }
+    }
+    const list = [].concat(...m3us, mh);
+    return { ok: true, count: list.length, channels: list };
+  },
+  async "/play"(q) {
+    const id = String(q.get("id") || "");
+    const se = num(q.get("season"), 1, 99), ep = q.get("ep") ? num(q.get("ep"), 1, 9999) : 0;
+    return { ok: true, id, season: ep ? se : 0, ep, streams: await within(s2Qualities(id, se, ep), 15000, []) };
+  },
+  async "/u/resolve"(q) {
+    return resolveUniversal(String(q.get("src") || ""), String(q.get("id") || ""), String(q.get("name") || ""), String(q.get("year") || ""), String(q.get("kind") || "movie"));
+  },
+  async "/u/episode"(q) {
+    return resolveUniversalEpisodeWorker(String(q.get("src") || ""), String(q.get("id") || ""), q.get("se"), q.get("ep"), String(q.get("name") || ""));
+  },
+  async "/u/servers"() {
+    if (!DB) return { ok: true, servers: [] };
+    await schema();
+    const { results } = await DB.prepare("SELECT * FROM server_records ORDER BY id ASC").all();
+    return { ok: true, servers: results || [] };
+  },
+};
+
+const RAW = {
+  s2: { base: () => [E.S2_URL], ok: /^\/(home|list|search|detail|qualities)$/ },
+  s4: { base: () => [E.S4_URL], ok: /^\/(home|list|search|detail|all|show)$/ },
+};
+async function raw(route, url, cors) {
+  const m = route.match(/^\/raw\/(s2|s4)(\/.*)?$/);
+  const src = m && m[1], path = (m && m[2]) || "/";
+  if (!src || !RAW[src] || !RAW[src].ok.test(path)) return json({ ok: false, error: "Not allowed" }, 404, cors);
+  const res = await fetch(RAW[src].base()[0] + path + url.search, { headers: UA });
+  return new Response(await res.text(), { status: res.status, headers: { "Content-Type": res.headers.get("Content-Type") || "application/json", ...cors } });
+}
+
+// Minimal Admin route preserved (full interactive console runs on /admin)
+async function admin(request, url, route) {
+  if (!E.ADMIN_PASSWORD) return new Response("Set ADMIN_PASSWORD secret in Cloudflare Worker settings.", { status: 200 });
+  if (route === "/admin" && request.method === "GET") {
+    return new Response("<!doctype html><meta charset=utf-8><title>CINEDOR Admin</title><body style='background:#0b0b0d;color:#f2f2f3;font-family:system-ui;padding:24px'><h1>CINEDOR Universal API v2.1.0</h1><p>Use the CINEDOR Web Admin Console or /admin/api/* endpoints with authenticated session.</p></body>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+  }
+  return json({ ok: false, error: "Admin API requires session cookie" }, 401, {});
+}

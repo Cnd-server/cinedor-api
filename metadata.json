@@ -1,0 +1,6 @@
+{
+  "name": "CINEDOR — Universal Download Management System",
+  "description": "Unified media download manager, stream separator, tokenized link generator, and Cloudflare Worker admin console for all CINEDOR servers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
