@@ -783,8 +783,10 @@ async function titlePage(src, path) {
         const e = (api.episodes || []).find((x) => x.season === se && x.episode === ep);
         list = (e && e.files) || [];
       }
-      // Files with a size first (biggest quality first), then the rest.
-      const fl = list.slice().sort((a, b) => (b.size ? 1 : 0) - (a.size ? 1 : 0) || qNum(b.quality) - qNum(a.quality));
+      // Files with a size first (biggest quality first), then the rest. Cinedor 1 (MovieBox) files go last:
+      // their host often sends the video to play in the browser instead of saving it.
+      const s1 = (f) => (f.src === "s1" ? 1 : 0);
+      const fl = list.slice().sort((a, b) => s1(a) - s1(b) || (b.size ? 1 : 0) - (a.size ? 1 : 0) || qNum(b.quality) - qNum(a.quality));
       const head = ep ? '<p class="note" style="margin:0 0 10px">Episode ' + String(ep).padStart(2, "0") + (se > 1 ? " · Season " + se : "") + "</p>" : "";
       box.innerHTML = fl.length
         ? head + '<div class="files">' + fl.slice(0, 10).map((f, n) => '<button class="file" type="button" data-f="' + n + '" style="width:100%;text-align:left;cursor:pointer;font:inherit;color:inherit"><div><b>' + esc(f.quality) + "</b><br><span>" + esc(sub(f) || "MP4") + '</span></div><span style="margin-left:auto;color:var(--red,#e50914)">' + icon.down + "</span></button>").join("") + "</div>" +
@@ -792,7 +794,17 @@ async function titlePage(src, path) {
         : '<p class="note">' + (isSeries ? "Every episode is on the download page." : "The files are on the download page.") + "</p>" +
           '<div class="actions" style="margin-top:14px"><button class="btn primary" type="button" id="dlPage">' + icon.down + " Open the download page</button></div>";
       box.querySelectorAll("[data-f]").forEach((b) => {
-        b.onclick = () => { toast("Starting download…"); openWith(b, () => downloadFile(it, fl[Number(b.dataset.f)], se, ep)); };
+        // Same tab, no new window: the file comes back as a download, so this page stays where it is.
+        const f0 = fl[Number(b.dataset.f)];
+        if (f0 && f0.src === "s1") { b.onclick = () => { toast("Starting download…"); openWith(b, () => downloadFile(it, f0, se, ep)); }; return; }
+        b.onclick = async () => {
+          if (b.disabled) return;
+          b.disabled = true;
+          toast("Starting download…");
+          try { location.href = await downloadFile(it, fl[Number(b.dataset.f)], se, ep); }
+          catch (err) { toast(err.message || "Try again in a moment"); }
+          finally { setTimeout(() => { b.disabled = false; }, 4000); }
+        };
       });
       document.getElementById("dlPage").onclick = (e) => { e.preventDefault(); openWith(e.currentTarget, () => downloadPage(it)); };
     };
