@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My Movie Site</title>
+<script src="config.js"></script>
+<style>
+  body{margin:0;background:#0b0b0d;color:#f2f2f3;font:15px system-ui,sans-serif}
+  .wrap{max-width:1000px;margin:0 auto;padding:16px}
+  form{display:flex;gap:8px}
+  input,select{flex:1;padding:10px 14px;border-radius:999px;border:1px solid #26262c;background:#0f0f12;color:inherit;font:inherit}
+  button{padding:10px 16px;border-radius:999px;border:0;background:#e50914;color:#fff;font-weight:600;cursor:pointer}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:12px;margin-top:16px}
+  .card{cursor:pointer}
+  .card img{width:100%;aspect-ratio:2/3;object-fit:cover;border-radius:10px;background:#17171b;display:block}
+  .card div{font-size:13px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .player{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:12px;overflow:hidden;margin-top:12px}
+  .player iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+  .eps{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+  .eps button{background:#17171b;border:1px solid #26262c;min-width:44px}
+  .eps button.on{border-color:#e50914}
+  .hide{display:none}
+  .msg{color:#a3a3ab;margin-top:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <form id="f"><input id="q" placeholder="Search movies..."><button>Search</button></form>
+  <div class="msg" id="msg"></div>
+  <div class="grid" id="grid"></div>
+
+  <div id="detail" class="hide">
+    <button id="back" type="button">&larr; Back</button>
+    <h2 id="title"></h2>
+    <div class="player"><iframe id="frame" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen></iframe></div>
+    <div id="epBox" class="hide">
+      <select id="season" style="margin-top:12px;flex:none"></select>
+      <div class="eps" id="eps"></div>
+    </div>
+    <p><button id="dl" type="button">Download</button></p>
+  </div>
+</div>
+
+<script>
+// Settings live in config.js (the only file you change).
+var CFG = window.CINEDOR || {};
+var API = String(CFG.api || "https://official.cinedor-api.workers.dev").replace(/\/+$/, "");
+var KEY = String(CFG.key || "");
+if (CFG.siteName) { document.title = CFG.siteName; }
+
+var $ = function (id) { return document.getElementById(id); };
+var esc = function (s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; }); };
+var cur = null, items = [];
+
+function get(path) {
+  return fetch(API + path, { headers: { "X-Api-Key": KEY } }).then(function (r) { return r.json(); });
+}
+
+function show(list) {
+  items = list || [];
+  $("grid").innerHTML = items.map(function (it, i) {
+    return '<div class="card" data-i="' + i + '"><img loading="lazy" referrerpolicy="no-referrer" src="' + esc(it.poster) + '" alt=""><div>' + esc(it.name || it.title) + "</div></div>";
+  }).join("");
+  $("msg").textContent = items.length ? "" : "Nothing found";
+}
+
+// Home page list
+get("/list?cat=new&page=1").then(function (j) { show(j.items); });
+
+$("f").onsubmit = function (e) {
+  e.preventDefault();
+  $("msg").textContent = "Searching...";
+  get("/search?q=" + encodeURIComponent($("q").value)).then(function (j) { show(j.items); });
+};
+
+$("grid").onclick = function (e) {
+  var c = e.target.closest(".card"); if (!c) return;
+  openTitle(items[+c.getAttribute("data-i")]);
+};
+$("back").onclick = function () { $("frame").src = "about:blank"; $("detail").classList.add("hide"); $("grid").classList.remove("hide"); };
+
+function openTitle(it) {
+  cur = it;
+  $("grid").classList.add("hide"); $("detail").classList.remove("hide");
+  $("title").textContent = it.name || it.title;
+  $("epBox").classList.add("hide");
+  var q = "?src=" + it.src + "&id=" + encodeURIComponent(it.id) + "&name=" + encodeURIComponent(it.name || it.title) + "&year=" + (it.year || "") + "&kind=" + (it.kind || "movie");
+  get("/u/resolve" + q).then(function (j) {
+    if (!j.ok) { $("msg").textContent = j.error || "Could not open"; return; }
+    var seasons = (j.seasons || []).filter(function (s) { return s.season > 0; });
+    if (seasons.length) {
+      $("season").innerHTML = seasons.map(function (s) { return '<option value="' + s.season + '" data-n="' + s.episodeCount + '">Season ' + s.season + "</option>"; }).join("");
+      $("epBox").classList.remove("hide");
+      drawEps();
+      playEp(seasons[0].season, 1);
+    } else {
+      $("frame").src = j.playerUrl; // the Cinedor player
+    }
+  });
+}
+
+function drawEps() {
+  var o = $("season").selectedOptions[0], n = +o.getAttribute("data-n") || 1, se = +o.value, h = "";
+  for (var i = 1; i <= n; i++) h += '<button type="button" data-se="' + se + '" data-ep="' + i + '">' + i + "</button>";
+  $("eps").innerHTML = h;
+}
+$("season").onchange = function () { drawEps(); playEp(+$("season").value, 1); };
+$("eps").onclick = function (e) { var b = e.target.closest("button"); if (b) playEp(+b.getAttribute("data-se"), +b.getAttribute("data-ep")); };
+
+function playEp(se, ep) {
+  cur.se = se; cur.ep = ep;
+  document.querySelectorAll("#eps button").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-ep") === ep); });
+  get("/u/episode?src=" + cur.src + "&id=" + encodeURIComponent(cur.id) + "&se=" + se + "&ep=" + ep + "&name=" + encodeURIComponent(cur.name || cur.title))
+    .then(function (j) { if (j.playerUrl) $("frame").src = j.playerUrl; });
+}
+
+// Download: makes a Cinedor download page link and opens it
+$("dl").onclick = function () {
+  var win = window.open("about:blank", "_blank"); // open now, or the browser blocks it
+  fetch(API + "/links/generate", {
+    method: "POST",
+    headers: { "X-Api-Key": KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ src: cur.src, externalId: cur.id, title: cur.name || cur.title, poster: cur.poster, year: cur.year, kind: cur.kind })
+  }).then(function (r) { return r.json(); }).then(function (j) {
+    if (j.ok && win) win.location.href = API + j.link.url;
+    else if (j.ok) location.href = API + j.link.url;
+    else { if (win) win.close(); alert(j.error || "Could not make the link"); }
+  });
+};
+</script>
+</body>
+</html>
