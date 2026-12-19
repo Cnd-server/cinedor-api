@@ -85,7 +85,7 @@ export default {
 
     // Standalone Branded CINEDOR Player (/watch)
     if (route === "/watch" && request.method === "GET") {
-      return renderWatchPlayerPage(url);
+      return renderWatchPlayerPage(url, ctx);
     }
 
     const r = await serve(request, url, route, ctx);
@@ -1728,14 +1728,295 @@ async function raw(route, url, cors) {
   return new Response(await res.text(), { status: res.status, headers: { "Content-Type": res.headers.get("Content-Type") || "application/json", ...cors } });
 }
 
-// Minimal Admin route preserved (full interactive console runs on /admin)
-async function admin(request, url, route) {
-  if (!E.ADMIN_PASSWORD) return new Response("Set ADMIN_PASSWORD secret in Cloudflare Worker settings.", { status: 200 });
-  if (route === "/admin" && request.method === "GET") {
-    return new Response("<!doctype html><meta charset=utf-8><title>CINEDOR Admin</title><body style='background:#0b0b0d;color:#f2f2f3;font-family:system-ui;padding:24px'><h1>CINEDOR Universal API v2.5.0</h1><p>Use the CINEDOR Web Admin Console or /admin/api/* endpoints with authenticated session.</p></body>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
-  }
-  return json({ ok: false, error: "Admin API requires session cookie" }, 401, {});
+// ====================================================================================
+// Admin control panel (/admin): password login, API keys, live requests, servers,
+// download links, app config and settings. Needs the ADMIN_PASSWORD secret and the D1 binding "DB".
+// ====================================================================================
+const adminTries = new Map();
+function adminPage(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
 }
+const aj = (body, status = 200, extra) => json(body, status, { "Cache-Control": "no-store", ...(extra || {}) });
+async function adminSessionOk(request) {
+  const c = (request.headers.get("Cookie") || "").match(/(?:^|;\s*)cd_admin=([^;]+)/);
+  if (!c) return false;
+  const [exp, sig] = decodeURIComponent(c[1]).split(".");
+  if (!exp || !sig || Number(exp) < Date.now()) return false;
+  return sameText(await hmac("admin:" + E.ADMIN_PASSWORD, exp), sig);
+}
+function adminSetupPage() {
+  return "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Cinedor API setup</title>" +
+    "<body style='margin:0;background:#0b0b0d;color:#f2f2f3;font:16px/1.5 system-ui,sans-serif;padding:24px'>" +
+    "<div style='max-width:520px;margin:auto;background:#17171b;border-radius:16px;padding:24px'><h1 style='font-size:20px;margin:0 0 8px'>One step left</h1>" +
+    "<p style='color:#a3a3ab'>Add a password for this control panel in Cloudflare:</p><ol style='padding-left:20px'>" +
+    "<li>This Worker &rarr; <b>Settings</b> &rarr; <b>Variables and Secrets</b> &rarr; <b>Add</b></li>" +
+    "<li>Type: <b>Secret</b>, Name: <b>ADMIN_PASSWORD</b>, Value: your password</li><li><b>Deploy</b>, then open this page again.</li></ol></div></body>";
+}
+
+async function admin(request, url, route) {
+  if (!E.ADMIN_PASSWORD) return adminPage(adminSetupPage());
+  if ((route === "/admin" || route === "/admin/") && request.method === "GET") return adminPage(ADMIN_HTML);
+
+  const ip = request.headers.get("CF-Connecting-IP") || "0";
+  if (route === "/admin/login" && request.method === "POST") {
+    const t = adminTries.get(ip) || { n: 0, at: Date.now() };
+    if (Date.now() - t.at > 15 * 60000) { t.n = 0; t.at = Date.now(); }
+    if (t.n >= 8) return aj({ ok: false, error: "Too many wrong tries. Wait 15 minutes." }, 429);
+    let body = {};
+    try { body = await request.json(); } catch (e) {}
+    if (!sameText(String(body.password || ""), String(E.ADMIN_PASSWORD))) {
+      t.n++; adminTries.set(ip, t);
+      if (adminTries.size > 5000) adminTries.clear();
+      return aj({ ok: false, error: "Wrong password" }, 401);
+    }
+    adminTries.delete(ip);
+    const exp = String(Date.now() + 7 * 864e5);
+    const cookie = "cd_admin=" + enc(exp + "." + (await hmac("admin:" + E.ADMIN_PASSWORD, exp))) + "; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=604800";
+    return aj({ ok: true }, 200, { "Set-Cookie": cookie });
+  }
+  if (route === "/admin/logout" && request.method === "POST") {
+    return aj({ ok: true }, 200, { "Set-Cookie": "cd_admin=; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=0" });
+  }
+  if (!route.startsWith("/admin/api/")) return aj({ ok: false, error: "Not found" }, 404);
+  if (request.headers.get("X-Admin") !== "1" || !(await adminSessionOk(request))) return aj({ ok: false, error: "login" }, 401);
+  if (!DB) return aj({ ok: false, needDb: true, error: "No database. Add the D1 binding named DB." }, 200);
+  await schema();
+  await loadSettings(true);
+  let body = {};
+  if (request.method === "POST") { try { body = await request.json(); } catch (e) {} }
+  const name = route.slice("/admin/api/".length);
+  try {
+    const fn = Object.prototype.hasOwnProperty.call(ADMIN_API, name) ? ADMIN_API[name] : null;
+    if (!fn) return aj({ ok: false, error: "Not found" }, 404);
+    return aj(await fn(body, url.searchParams, url));
+  } catch (e) {
+    return aj({ ok: false, error: String((e && e.message) || e) }, 500);
+  }
+}
+
+async function bumpVersion() {
+  await DB.prepare("INSERT INTO settings (k, v) VALUES ('ver', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(String(Date.now())).run();
+}
+const cleanOrigins = (v) => String(v || "").split(/[\s,]+/).map((x) => x.trim().replace(/\/+$/, "")).filter((x) => /^https?:\/\/[^/]+$/.test(x)).slice(0, 20).join(",");
+const keyView = (k, use) => ({
+  id: k.id, key: k.key, name: k.name, created: k.created, expires: k.expires || 0, enabled: !!k.enabled,
+  origins: k.origins || "", rate: k.rate || 0,
+  today: (use[k.id] && use[k.id].today) || 0, total: (use[k.id] && use[k.id].total) || 0, last: (use[k.id] && use[k.id].last) || 0,
+  state: !k.enabled ? "off" : k.expires && k.expires < Date.now() ? "expired" : "active",
+});
+// Fields of /config that the API works out itself: never stored from the editor.
+const CONFIG_COMPUTED = ["endpoints", "requireApiKey", "updatedAt", "schemaVersion", "servers"];
+
+const ADMIN_API = {
+  async overview() {
+    const now = Date.now();
+    const today = dayOf(now);
+    // The log keeps 3 days.
+    await DB.prepare("DELETE FROM logs WHERE at < ?").bind(now - 3 * 864e5).run();
+    const days = Array.from({ length: 14 }, (_, i) => dayOf(now - (13 - i) * 864e5));
+    const [d, k, routes, countries, last] = await DB.batch([
+      DB.prepare("SELECT day, SUM(n) AS n, SUM(err) AS err FROM daily WHERE day >= ? GROUP BY day").bind(days[0]),
+      DB.prepare("SELECT enabled, expires FROM keys"),
+      DB.prepare("SELECT route, COUNT(*) AS n FROM logs WHERE at >= ? GROUP BY route ORDER BY n DESC LIMIT 10").bind(now - 864e5),
+      DB.prepare("SELECT country, COUNT(*) AS n FROM logs WHERE at >= ? AND country != '' GROUP BY country ORDER BY n DESC LIMIT 8").bind(now - 864e5),
+      DB.prepare("SELECT COUNT(*) AS n, AVG(ms) AS ms FROM logs WHERE at >= ?").bind(now - 3600000),
+    ]);
+    const byDay = Object.fromEntries((d.results || []).map((r) => [r.day, r]));
+    const ks = k.results || [];
+    const settings = { ...SET };
+    delete settings._stream_secret;
+    delete settings.remote_config_json;
+    return {
+      ok: true,
+      today: { n: (byDay[today] && byDay[today].n) || 0, err: (byDay[today] && byDay[today].err) || 0 },
+      lastHour: { n: (last.results[0] && last.results[0].n) || 0, ms: Math.round((last.results[0] && last.results[0].ms) || 0) },
+      keys: { active: ks.filter((x) => x.enabled && !(x.expires && x.expires < now)).length, expired: ks.filter((x) => x.expires && x.expires < now).length, off: ks.filter((x) => !x.enabled).length, all: ks.length },
+      days: days.map((x) => ({ day: x, n: (byDay[x] && byDay[x].n) || 0, err: (byDay[x] && byDay[x].err) || 0 })),
+      routes: routes.results || [],
+      countries: countries.results || [],
+      settings,
+    };
+  },
+
+  async keys() {
+    const now = Date.now();
+    const [k, t, a, l] = await DB.batch([
+      DB.prepare("SELECT * FROM keys ORDER BY created DESC"),
+      DB.prepare("SELECT kid, n FROM daily WHERE day = ?").bind(dayOf(now)),
+      DB.prepare("SELECT kid, SUM(n) AS n FROM daily GROUP BY kid"),
+      DB.prepare("SELECT kid, MAX(at) AS at FROM logs GROUP BY kid"),
+    ]);
+    const use = {};
+    for (const r of t.results || []) (use[r.kid] = use[r.kid] || {}).today = r.n;
+    for (const r of a.results || []) (use[r.kid] = use[r.kid] || {}).total = r.n;
+    for (const r of l.results || []) (use[r.kid] = use[r.kid] || {}).last = r.at;
+    return { ok: true, keys: (k.results || []).map((x) => keyView(x, use)), open: use.open || {} };
+  },
+
+  async "keys/create"(b) {
+    const name = String(b.name || "").trim().slice(0, 60);
+    if (!name) return { ok: false, error: "Give the key a name" };
+    const days = Math.max(0, Math.min(36500, Number(b.days) || 0));
+    const row = {
+      id: randomKey(10), key: "cd_" + randomKey(32), name, created: Date.now(), expires: days ? Date.now() + days * 864e5 : 0,
+      enabled: 1, origins: cleanOrigins(b.origins), rate: Math.max(0, Math.min(100000, Number(b.rate) || 0)),
+    };
+    await DB.prepare("INSERT INTO keys (id, key, name, created, expires, enabled, origins, rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(row.id, row.key, row.name, row.created, row.expires, row.enabled, row.origins, row.rate).run();
+    keyMem.clear();
+    return { ok: true, key: keyView(row, {}) };
+  },
+
+  async "keys/update"(b) {
+    const k = await DB.prepare("SELECT * FROM keys WHERE id = ?").bind(String(b.id || "")).first();
+    if (!k) return { ok: false, error: "Key not found" };
+    let expires = k.expires || 0;
+    if (b.never) expires = 0;
+    if (Number(b.addDays) > 0) expires = Math.max(Date.now(), expires || Date.now()) + Math.min(36500, Number(b.addDays)) * 864e5;
+    if (b.setDays !== undefined && b.setDays !== null && b.setDays !== "") expires = Number(b.setDays) > 0 ? Date.now() + Math.min(36500, Number(b.setDays)) * 864e5 : 0;
+    const enabled = b.enabled === undefined ? k.enabled : b.enabled ? 1 : 0;
+    const name = b.name !== undefined ? String(b.name).trim().slice(0, 60) || k.name : k.name;
+    const origins = b.origins !== undefined ? cleanOrigins(b.origins) : k.origins;
+    const rate = b.rate !== undefined ? Math.max(0, Math.min(100000, Number(b.rate) || 0)) : k.rate;
+    let key = k.key;
+    if (b.newKey) key = "cd_" + randomKey(32);
+    await DB.prepare("UPDATE keys SET name = ?, expires = ?, enabled = ?, origins = ?, rate = ?, key = ? WHERE id = ?").bind(name, expires, enabled, origins, rate, key, k.id).run();
+    keyMem.clear();
+    return { ok: true };
+  },
+
+  async "keys/delete"(b) {
+    await DB.prepare("DELETE FROM keys WHERE id = ?").bind(String(b.id || "")).run();
+    keyMem.clear();
+    return { ok: true };
+  },
+
+  async logs(b, q) {
+    const after = Number(q.get("after")) || 0;
+    const kid = q.get("kid") || "";
+    const st = q.get("status") || "";
+    let sql = "SELECT logs.*, keys.name AS kname FROM logs LEFT JOIN keys ON keys.id = logs.kid WHERE logs.id > ?";
+    const args = [after];
+    if (kid) { sql += " AND logs.kid = ?"; args.push(kid); }
+    if (st === "err") sql += " AND logs.status >= 400";
+    sql += " ORDER BY logs.id DESC LIMIT 80";
+    const { results } = await DB.prepare(sql).bind(...args).all();
+    return { ok: true, logs: results || [] };
+  },
+
+  async servers() {
+    const time = async (id, fn) => {
+      const t = Date.now();
+      let ok = false, note = "";
+      try { const r = await within(fn(), 15000, null); ok = !!(r && r.ok); note = (r && r.note) || (ok ? "" : "No answer"); } catch (e) { note = "Error"; }
+      if (!ok) {
+        const why = [...LAST.entries()].filter(([h]) => (HOSTS_OF[id] || []).some((x) => h.includes(x))).map(([h, w]) => h + ": " + w);
+        if (why.length) note = why.join(", ");
+      }
+      return { id, name: SERVER_NAMES[id] || id, ok, ms: Date.now() - t, note, switchedOff: off(id) };
+    };
+    const items = (r) => (Array.isArray(r) ? r : (r && r.items) || []);
+    const results = await Promise.all([
+      time("s1", async () => { const r = items(await s1Home()); return { ok: r.length > 0, note: r.length ? r.length + " titles on home" : "" }; }),
+      time("s2", async () => { const r = await s2List(1); return { ok: items(r).length > 0, note: r && r.maxPage ? r.maxPage + " pages" : "" }; }),
+      time("s3", async () => { const j = await bdFetch("per_page=1&_fields=id"); return { ok: Array.isArray(j), note: String(bdWorking || "").replace(/^https:\/\//, "") }; }),
+      time("s4", async () => { const r = items(await s4List("/home", 1)); return { ok: r.length > 0, note: r.length ? r.length + " on first page" : "" }; }),
+      time("s5", async () => { const r = items(await s5List("/movies/", 1)); return { ok: r.length > 0, note: r.length ? r.length + " on first page" : "" }; }),
+      time("s6", async () => { const r = items(await s6List("/api/movies", 1)); return { ok: r.length > 0, note: r.length ? r.length + " on first page" : "" }; }),
+      time("rt", async () => { const h = await getText(RT_BASE + "/categories/bengali", 12000); return { ok: !!(h && h.includes("__next_f")), note: "" }; }),
+      time("tv", async () => {
+        const t = await getText(E.TV_BASE + "tv_channels.m3u", 10000);
+        if (t && t.includes("#EXTINF")) return { ok: true, note: "Own lists" };
+        const f = await getText(TV_FALLBACK[0][0], 10000);
+        return { ok: !!(f && f.includes("#EXTINF")), note: f ? "Backup lists" : "" };
+      }),
+    ]);
+    return { ok: true, servers: results };
+  },
+
+  async settings(b) {
+    const allowed = ["require_key", "require_token", "api_off", "rate"].concat(SERVERS.map(([id]) => "off_" + id));
+    const stmts = [];
+    for (const [k, v] of Object.entries(b || {})) {
+      if (!allowed.includes(k)) continue;
+      const val = k === "rate" ? String(Math.max(1, Math.min(100000, Number(v) || 120))) : v ? "1" : "0";
+      stmts.push(DB.prepare("INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(k, val));
+    }
+    if (stmts.length) await DB.batch(stmts);
+    await bumpVersion();
+    await loadSettings(true);
+    const settings = { ...SET };
+    delete settings._stream_secret;
+    delete settings.remote_config_json;
+    return { ok: true, settings };
+  },
+
+  async try(b, q) {
+    const path = String(q.get("path") || "/home");
+    const u = new URL("https://x" + (path.startsWith("/") ? path : "/" + path));
+    const fn = Object.prototype.hasOwnProperty.call(ROUTES, u.pathname) ? ROUTES[u.pathname] : null;
+    if (!fn) return { ok: false, error: "Unknown route" };
+    const t = Date.now();
+    const body = await fn(u.searchParams, { waitUntil() {} });
+    return { ok: true, ms: Date.now() - t, body };
+  },
+
+  async "logs/clear"() {
+    await DB.batch([DB.prepare("DELETE FROM logs"), DB.prepare("DELETE FROM daily")]);
+    return { ok: true };
+  },
+
+  async links() {
+    const { results } = await DB.prepare(
+      "SELECT link_id, src, external_id, title, kind, created_at, expires_at, status, click_count, last_clicked_at FROM link_tokens ORDER BY created_at DESC LIMIT 100"
+    ).all();
+    return { ok: true, links: results || [] };
+  },
+
+  async "links/revoke"(b) {
+    const id = String(b.id || "").trim();
+    if (!id) return { ok: false, error: "Missing link id" };
+    const r = await DB.prepare("UPDATE link_tokens SET status = 'revoked' WHERE link_id = ?").bind(id).run();
+    if (!r || !r.meta || !r.meta.changes) return { ok: false, error: "Link not found" };
+    return { ok: true };
+  },
+
+  async config(b, q, url) {
+    return { ok: true, config: getWorkerRemoteConfig(url.origin) };
+  },
+
+  async "config/save"(b, q, url) {
+    let toStore = "";
+    if (!b.reset) {
+      const cfg = b.config;
+      if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return { ok: false, error: "The config must be one { ... } object." };
+      const clean = { ...cfg };
+      for (const k of CONFIG_COMPUTED) delete clean[k];
+      toStore = JSON.stringify(clean);
+      if (toStore.length > 60000) return { ok: false, error: "The config is too big (more than 60 KB)." };
+    }
+    if (toStore) {
+      await DB.prepare("INSERT INTO settings (k, v) VALUES ('remote_config_json', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(toStore).run();
+    } else {
+      await DB.prepare("DELETE FROM settings WHERE k = 'remote_config_json'").run();
+    }
+    await bumpVersion();
+    await loadSettings(true);
+    return { ok: true, config: getWorkerRemoteConfig(url.origin) };
+  },
+};
+
+const ADMIN_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<meta name=\"robots\" content=\"noindex, nofollow\">\n<title>Cinedor API control<\/title>\n<style>\n:root{\n  --bg:#0b0b0d; --card:#17171b; --line:#26262c; --field:#0f0f12;\n  --text:#f2f2f3; --mute:#a3a3ab; --red:#e50914; --red-dim:#7a0a10;\n  --ok:#2fbf71; --bad:#ff5a5f; --warn:#f5b13d;\n}\n*{box-sizing:border-box}\nhtml,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif;-webkit-text-size-adjust:100%}\nbody{min-height:100vh}\nbutton,input,select{font:inherit;color:inherit}\n.wrap{max-width:980px;margin:0 auto;padding:0 16px 40px}\nheader{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}\n.top{display:flex;align-items:center;gap:12px;max-width:980px;margin:0 auto;padding:12px 16px}\n.brand{font-weight:800;font-size:18px;letter-spacing:.2px}\n.brand b{color:var(--red)}\n.live{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mute);margin-left:auto}\n.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block}\n.dot.bad{background:var(--bad)} .dot.off{background:#5b5b63}\n.tabs{display:flex;gap:8px;overflow-x:auto;max-width:980px;margin:0 auto;padding:0 16px 12px;scrollbar-width:none}\n.tabs::-webkit-scrollbar{display:none}\n.tab{flex:none;border:1px solid var(--line);background:var(--card);border-radius:999px;padding:7px 14px;cursor:pointer;color:var(--mute)}\n.tab.on{color:var(--text);border-color:var(--red)}\n.btn{background:var(--red);color:#fff;border:0;border-radius:999px;padding:9px 16px;font-weight:600;cursor:pointer;white-space:nowrap}\n.btn.sm{padding:6px 12px;font-size:13px}\n.btn:disabled{opacity:.5;cursor:default}\n.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-top:16px}\n.card h2{font-size:15px;margin:0 0 12px;font-weight:700}\n.muted{color:var(--mute)}\n.small{font-size:13px}\n.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:16px}\n@media (min-width:720px){.tiles{grid-template-columns:repeat(4,minmax(0,1fr))}}\n.tile{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px 16px}\n.tile .k{font-size:13px;color:var(--mute)}\n.tile .v{font-size:28px;font-weight:800;margin-top:2px;font-variant-numeric:tabular-nums}\n.tile .s{font-size:12px;color:var(--mute)}\n.chart{position:relative;height:170px;display:flex;align-items:flex-end;gap:2px;padding-top:8px;border-bottom:1px solid var(--line)}\n.bar{flex:1;min-width:0;height:100%;display:flex;align-items:flex-end;cursor:pointer;position:relative}\n.bar i{display:block;width:100%;background:var(--red);border-radius:4px 4px 0 0;min-height:0}\n.bar:hover i,.bar.on i{background:#ff3b45}\n.axis{display:flex;gap:2px;font-size:11px;color:var(--mute);margin-top:4px}\n.axis span{flex:1;text-align:center;min-width:0;overflow:hidden}\n.tip{position:absolute;top:0;transform:translateX(-50%);background:#000;border:1px solid var(--line);border-radius:10px;padding:6px 10px;font-size:12px;white-space:nowrap;pointer-events:none;z-index:2}\n.rows{display:flex;flex-direction:column;gap:8px}\n.row{display:flex;align-items:center;gap:10px;min-width:0}\n.row .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.row .num{font-variant-numeric:tabular-nums;color:var(--mute)}\n.grid2{display:grid;gap:16px}\n@media (min-width:720px){.grid2{grid-template-columns:1fr 1fr}}\nlabel.f{display:block;font-size:13px;color:var(--mute);margin:10px 0 4px}\ninput.i,select.i{width:100%;background:var(--field);border:1px solid var(--line);border-radius:12px;padding:10px 12px;outline:none}\ninput.i:focus,select.i:focus{border-color:var(--red)}\n.chips{display:flex;flex-wrap:wrap;gap:8px}\n.chip{border:1px solid var(--line);background:var(--field);border-radius:999px;padding:6px 12px;cursor:pointer;font-size:13px;color:var(--mute)}\n.chip.on{border-color:var(--red);color:var(--text)}\n.key{border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:12px}\n.key .head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}\n.key .title{font-weight:700;font-size:15px}\n.badge{font-size:12px;border-radius:999px;padding:2px 9px;border:1px solid var(--line)}\n.badge.active{color:var(--ok);border-color:#1f5a3a}\n.badge.expired{color:var(--warn);border-color:#5c4419}\n.badge.off{color:var(--mute)}\n.code{display:flex;gap:8px;align-items:center;margin-top:10px;background:var(--field);border:1px solid var(--line);border-radius:12px;padding:8px 10px}\n.code code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:13px ui-monospace,Menlo,Consolas,monospace}\n.meta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px;margin-top:10px;font-size:13px}\n@media (min-width:720px){.meta{grid-template-columns:repeat(4,minmax(0,1fr))}}\n.meta b{display:block;font-weight:600;color:var(--text)}\n.meta span{color:var(--mute)}\n.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}\n.log{font-size:13px;border-top:1px solid var(--line);padding:9px 0;display:grid;grid-template-columns:auto 1fr auto;gap:2px 10px;align-items:center}\n.log:first-child{border-top:0}\n.st{font-weight:700;font-variant-numeric:tabular-nums}\n.st.ok{color:var(--ok)} .st.bad{color:var(--bad)}\n.log .what{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.log .when{color:var(--mute);font-variant-numeric:tabular-nums}\n.log .sub{grid-column:2 / 4;color:var(--mute);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.srv{display:flex;align-items:center;gap:10px;border-top:1px solid var(--line);padding:12px 0}\n.srv:first-child{border-top:0}\n.srv .name{flex:1;min-width:0}\n.srv .name small{display:block;color:var(--mute);font-size:12px}\n.switch{position:relative;width:46px;height:26px;flex:none}\n.switch input{opacity:0;width:0;height:0;position:absolute}\n.switch span{position:absolute;inset:0;background:#3a3a42;border-radius:999px;cursor:pointer;transition:.15s}\n.switch span:before{content:\"\";position:absolute;width:20px;height:20px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.15s}\n.switch input:checked+span{background:var(--red)}\n.switch input:checked+span:before{transform:translateX(20px)}\n.set{display:flex;align-items:center;gap:12px;border-top:1px solid var(--line);padding:12px 0}\n.set:first-child{border-top:0}\n.set .name{flex:1;min-width:0}\n.set .name small{display:block;color:var(--mute);font-size:12px}\npre.out{background:var(--field);border:1px solid var(--line);border-radius:12px;padding:12px;overflow:auto;max-height:420px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;margin:12px 0 0}\n.login{max-width:380px;margin:12vh auto 0;padding:0 16px}\n.login .card{padding:24px}\n.err{color:var(--bad);font-size:13px;min-height:18px;margin-top:8px}\n.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:#000;border:1px solid var(--line);border-radius:999px;padding:9px 16px;font-size:14px;z-index:20;max-width:calc(100% - 32px)}\n.hide{display:none!important}\n.empty{color:var(--mute);font-size:14px;padding:8px 0}\n.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center}\n.filters select{width:auto}\ntable.t{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}\ntable.t td,table.t th{text-align:left;padding:6px 4px;border-top:1px solid var(--line)}\ntable.t th{color:var(--mute);font-weight:600}\ntable.t td.n{text-align:right;font-variant-numeric:tabular-nums}\ndetails summary{cursor:pointer;color:var(--mute);font-size:13px;margin-top:10px}\n<\/style>\n<\/head>\n<body>\n\n<div id=\"loginView\" class=\"login hide\">\n  <div class=\"brand\" style=\"text-align:center;font-size:22px\">Cinedor <b>API<\/b><\/div>\n  <div class=\"card\">\n    <h2>Sign in<\/h2>\n    <form id=\"loginForm\">\n      <label class=\"f\" for=\"pw\">Password<\/label>\n      <input class=\"i\" id=\"pw\" type=\"password\" autocomplete=\"current-password\" required>\n      <div class=\"err\" id=\"loginErr\"><\/div>\n      <button class=\"btn\" style=\"width:100%;margin-top:6px\" type=\"submit\">Sign in<\/button>\n    <\/form>\n  <\/div>\n<\/div>\n\n<div id=\"appView\" class=\"hide\">\n  <header>\n    <div class=\"top\">\n      <div class=\"brand\">Cinedor <b>API<\/b><\/div>\n      <div class=\"live\"><span class=\"dot\" id=\"liveDot\"><\/span><span id=\"liveText\">Live<\/span><\/div>\n      <button class=\"btn sm\" id=\"logout\" type=\"button\">Sign out<\/button>\n    <\/div>\n    <nav class=\"tabs\" id=\"tabs\">\n      <button class=\"tab on\" data-t=\"overview\" type=\"button\">Overview<\/button>\n      <button class=\"tab\" data-t=\"keys\" type=\"button\">Keys<\/button>\n      <button class=\"tab\" data-t=\"live\" type=\"button\">Live requests<\/button>\n      <button class=\"tab\" data-t=\"servers\" type=\"button\">Servers<\/button>\n      <button class=\"tab\" data-t=\"test\" type=\"button\">Test<\/button>\n      <button class=\"tab\" data-t=\"links\" type=\"button\">Links<\/button>\n      <button class=\"tab\" data-t=\"config\" type=\"button\">App config<\/button>\n      <button class=\"tab\" data-t=\"settings\" type=\"button\">Settings<\/button>\n    <\/nav>\n  <\/header>\n\n  <main class=\"wrap\">\n    <div id=\"needDb\" class=\"card hide\">\n      <h2>One step left: the database<\/h2>\n      <p class=\"muted\">Keys, settings and the live log are saved in a Cloudflare D1 database.<\/p>\n      <ol>\n        <li>Cloudflare &rarr; <b>Storage &amp; Databases<\/b> &rarr; <b>D1<\/b> &rarr; <b>Create<\/b> &rarr; name it <b>cinedor-api<\/b> &rarr; <b>Create<\/b><\/li>\n        <li>This Worker &rarr; <b>Bindings<\/b> &rarr; <b>Add binding<\/b> &rarr; <b>D1 database<\/b><\/li>\n        <li>Variable name: <b>DB<\/b>, database: <b>cinedor-api<\/b> &rarr; <b>Add binding<\/b><\/li>\n        <li>Open this page again.<\/li>\n      <\/ol>\n    <\/div>\n\n    <!-- Overview -->\n    <section data-p=\"overview\">\n      <div class=\"tiles\">\n        <div class=\"tile\"><div class=\"k\">Requests today<\/div><div class=\"v\" id=\"tToday\">\u2013<\/div><div class=\"s\" id=\"tTodayErr\">&nbsp;<\/div><\/div>\n        <div class=\"tile\"><div class=\"k\">Last hour<\/div><div class=\"v\" id=\"tHour\">\u2013<\/div><div class=\"s\" id=\"tHourMs\">&nbsp;<\/div><\/div>\n        <div class=\"tile\"><div class=\"k\">Active keys<\/div><div class=\"v\" id=\"tKeys\">\u2013<\/div><div class=\"s\" id=\"tKeysSub\">&nbsp;<\/div><\/div>\n        <div class=\"tile\"><div class=\"k\">Servers working<\/div><div class=\"v\" id=\"tSrv\">\u2013<\/div><div class=\"s\" id=\"tSrvSub\">&nbsp;<\/div><\/div>\n      <\/div>\n      <div class=\"card\">\n        <h2>Requests, last 14 days<\/h2>\n        <div class=\"chart\" id=\"chart\" role=\"img\" aria-label=\"Requests per day\"><\/div>\n        <div class=\"axis\" id=\"axis\"><\/div>\n        <details><summary>Show as a table<\/summary><table class=\"t\" id=\"dayTable\"><\/table><\/details>\n      <\/div>\n      <div class=\"grid2\">\n        <div class=\"card\"><h2>Most used routes (24 hours)<\/h2><div class=\"rows\" id=\"routes\"><\/div><\/div>\n        <div class=\"card\"><h2>Countries (24 hours)<\/h2><div class=\"rows\" id=\"countries\"><\/div><\/div>\n      <\/div>\n    <\/section>\n\n    <!-- Keys -->\n    <section data-p=\"keys\" class=\"hide\">\n      <div class=\"card\">\n        <h2>New key<\/h2>\n        <form id=\"newKey\">\n          <label class=\"f\" for=\"kName\">Name (who uses it)<\/label>\n          <input class=\"i\" id=\"kName\" maxlength=\"60\" placeholder=\"Cinedor app\" required>\n          <label class=\"f\">How long it works<\/label>\n          <div class=\"chips\" id=\"kDays\">\n            <button type=\"button\" class=\"chip\" data-d=\"1\">1 day<\/button>\n            <button type=\"button\" class=\"chip\" data-d=\"7\">7 days<\/button>\n            <button type=\"button\" class=\"chip on\" data-d=\"30\">1 month<\/button>\n            <button type=\"button\" class=\"chip\" data-d=\"90\">3 months<\/button>\n            <button type=\"button\" class=\"chip\" data-d=\"180\">6 months<\/button>\n            <button type=\"button\" class=\"chip\" data-d=\"365\">1 year<\/button>\n            <button type=\"button\" class=\"chip\" data-d=\"0\">No end<\/button>\n            <button type=\"button\" class=\"chip\" data-d=\"c\">Other<\/button>\n          <\/div>\n          <input class=\"i hide\" id=\"kCustom\" type=\"number\" min=\"1\" max=\"36500\" inputmode=\"numeric\" placeholder=\"Number of days\" style=\"margin-top:8px\">\n          <label class=\"f\" for=\"kRate\">Requests per minute (empty = the default)<\/label>\n          <input class=\"i\" id=\"kRate\" type=\"number\" min=\"1\" max=\"100000\" inputmode=\"numeric\" placeholder=\"300\">\n          <label class=\"f\" for=\"kOrigins\">Only these websites (optional, for browser use)<\/label>\n          <input class=\"i\" id=\"kOrigins\" placeholder=\"https://cinedor.netlify.app\">\n          <button class=\"btn\" type=\"submit\" style=\"margin-top:14px\">Make key<\/button>\n        <\/form>\n      <\/div>\n      <div class=\"card\">\n        <div class=\"filters\"><h2 style=\"margin:0;flex:1\">All keys<\/h2>\n          <select class=\"i\" id=\"kFilter\"><option value=\"\">All<\/option><option value=\"active\">Active<\/option><option value=\"expired\">Expired<\/option><option value=\"off\">Off<\/option><\/select>\n        <\/div>\n        <div id=\"keyList\"><\/div>\n        <div class=\"muted small\" id=\"openUse\" style=\"margin-top:12px\"><\/div>\n      <\/div>\n    <\/section>\n\n    <!-- Live -->\n    <section data-p=\"live\" class=\"hide\">\n      <div class=\"card\">\n        <div class=\"filters\">\n          <h2 style=\"margin:0;flex:1\">Live requests<\/h2>\n          <select class=\"i\" id=\"lKey\"><option value=\"\">All keys<\/option><\/select>\n          <select class=\"i\" id=\"lStatus\"><option value=\"\">All<\/option><option value=\"err\">Errors only<\/option><\/select>\n          <button class=\"btn sm\" id=\"lPause\" type=\"button\">Pause<\/button>\n        <\/div>\n        <div class=\"muted small\" style=\"margin-top:6px\">New requests show up every 3 seconds. The log keeps 3 days.<\/div>\n        <div id=\"logList\" style=\"margin-top:8px\"><\/div>\n      <\/div>\n    <\/section>\n\n    <!-- Servers -->\n    <section data-p=\"servers\" class=\"hide\">\n      <div class=\"card\">\n        <div class=\"filters\"><h2 style=\"margin:0;flex:1\">Servers<\/h2><button class=\"btn sm\" id=\"sCheck\" type=\"button\">Check now<\/button><\/div>\n        <div class=\"muted small\" style=\"margin-top:6px\">Checked every 60 seconds while this page is open. The switch turns a server on or off in the API.<\/div>\n        <div id=\"srvList\" style=\"margin-top:8px\"><\/div>\n      <\/div>\n    <\/section>\n\n    <!-- Test -->\n    <section data-p=\"test\" class=\"hide\">\n      <div class=\"card\">\n        <h2>Try the API<\/h2>\n        <div class=\"chips\" id=\"tryChips\">\n          <button type=\"button\" class=\"chip\" data-p=\"/home\">Home<\/button>\n          <button type=\"button\" class=\"chip\" data-p=\"/list?cat=new&page=1\">Latest<\/button>\n          <button type=\"button\" class=\"chip\" data-p=\"/list?cat=movies&page=1\">Movies<\/button>\n          <button type=\"button\" class=\"chip\" data-p=\"/list?cat=series&page=1\">Series<\/button>\n          <button type=\"button\" class=\"chip\" data-p=\"/list?cat=anime&page=1\">Anime<\/button>\n          <button type=\"button\" class=\"chip\" data-p=\"/list?cat=bangla&page=1\">Bangla<\/button>\n          <button type=\"button\" class=\"chip\" data-p=\"/search?q=avatar\">Search<\/button>\n          <button type=\"button\" class=\"chip\" data-p=\"/tv\">Live TV<\/button>\n                  <\/div>\n        <form id=\"tryForm\" style=\"display:flex;gap:8px;margin-top:12px\">\n          <input class=\"i\" id=\"tryPath\" value=\"/home\" spellcheck=\"false\" autocapitalize=\"off\">\n          <button class=\"btn\" type=\"submit\">Run<\/button>\n        <\/form>\n        <div class=\"muted small\" id=\"tryInfo\" style=\"margin-top:8px\"><\/div>\n        <div id=\"tryCards\"><\/div>\n        <pre class=\"out hide\" id=\"tryOut\"><\/pre>\n      <\/div>\n    <\/section>\n\n    <!-- Links -->\n    <section data-p=\"links\" class=\"hide\">\n      <div class=\"card\">\n        <div class=\"filters\"><h2 style=\"margin:0;flex:1\">Download links<\/h2>\n          <select class=\"i\" id=\"lnFilter\"><option value=\"\">All<\/option><option value=\"active\">Active<\/option><option value=\"expired\">Expired<\/option><option value=\"revoked\">Revoked<\/option><\/select>\n          <button class=\"btn sm\" id=\"lnReload\" type=\"button\">Reload<\/button>\n        <\/div>\n        <div class=\"muted small\" style=\"margin-top:6px\">The newest 100 links made with /links/generate. Revoke stops a link at once.<\/div>\n        <div id=\"linkList\" style=\"margin-top:8px\"><\/div>\n      <\/div>\n    <\/section>\n\n    <!-- App config -->\n    <section data-p=\"config\" class=\"hide\">\n      <div class=\"card\">\n        <h2>App config<\/h2>\n        <p class=\"muted small\" style=\"margin-top:0\">What your app reads from <b>/config<\/b>: player, notice, app update, ads. Edit and press Save. Server on/off and \"Key required\" are set on the Servers and Settings tabs.<\/p>\n        <textarea class=\"i\" id=\"cfgText\" spellcheck=\"false\" autocapitalize=\"off\" style=\"display:block;width:100%;box-sizing:border-box;min-height:420px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre\"><\/textarea>\n        <div class=\"err\" id=\"cfgErr\"><\/div>\n        <div style=\"display:flex;gap:8px;flex-wrap:wrap;margin-top:8px\">\n          <button class=\"btn\" id=\"cfgSave\" type=\"button\">Save<\/button>\n          <button class=\"btn sm\" id=\"cfgReload\" type=\"button\">Reload<\/button>\n          <button class=\"btn sm\" id=\"cfgReset\" type=\"button\">Back to defaults<\/button>\n          <a class=\"btn sm\" href=\"/config?fresh=1\" target=\"_blank\" rel=\"noopener\" style=\"text-decoration:none\">Open /config<\/a>\n        <\/div>\n      <\/div>\n    <\/section>\n\n    <!-- Settings -->\n    <section data-p=\"settings\" class=\"hide\">\n      <div class=\"card\">\n        <h2>Protection<\/h2>\n        <div class=\"set\"><div class=\"name\">Key required<small>Without a working key the API answers nothing.<\/small><\/div>\n          <label class=\"switch\"><input type=\"checkbox\" data-s=\"require_key\"><span><\/span><\/label><\/div>\n        <div class=\"set\"><div class=\"name\">Token for videos<small>/detail and /play also need a 10-minute token from /token.<\/small><\/div>\n          <label class=\"switch\"><input type=\"checkbox\" data-s=\"require_token\"><span><\/span><\/label><\/div>\n        <div class=\"set\"><div class=\"name\">Pause the whole API<small>Every app and website gets \"The API is paused\".<\/small><\/div>\n          <label class=\"switch\"><input type=\"checkbox\" data-s=\"api_off\"><span><\/span><\/label><\/div>\n        <div class=\"set\"><div class=\"name\">Default requests per minute<small>For keys without their own number.<\/small><\/div>\n          <input class=\"i\" id=\"sRate\" type=\"number\" min=\"1\" max=\"100000\" inputmode=\"numeric\" style=\"width:110px\"><\/div>\n      <\/div>\n      <div class=\"card\">\n        <h2>Log<\/h2>\n        <p class=\"muted small\" style=\"margin-top:0\">Deletes the request log and the day counts. Keys stay.<\/p>\n        <button class=\"btn\" id=\"clearLog\" type=\"button\">Clear the log<\/button>\n      <\/div>\n      <div class=\"card\">\n        <h2>Address for apps<\/h2>\n        <div class=\"code\"><code id=\"apiBase\"><\/code><button class=\"btn sm\" type=\"button\" data-copy=\"apiBase\">Copy<\/button><\/div>\n        <p class=\"muted small\">Send the key in the <b>X-Api-Key<\/b> header with every request.<\/p>\n      <\/div>\n    <\/section>\n  <\/main>\n<\/div>\n\n<div class=\"toast hide\" id=\"toast\"><\/div>\n\n<script>\n(function () {\n  \"use strict\";\n  var $ = function (id) { return document.getElementById(id); };\n  var esc = function (s) { return String(s == null ? \"\" : s).replace(/[&<>\"']/g, function (c) { return { \"&\": \"&amp;\", \"<\": \"&lt;\", \">\": \"&gt;\", '\"': \"&quot;\", \"'\": \"&#39;\" }[c]; }); };\n  var fmt = function (n) { return Number(n || 0).toLocaleString(\"en\"); };\n  var tab = \"overview\";\n  var timers = [];\n  var lastLog = 0, paused = false, keyNames = {};\n  var SERVER_NAMES = { s1: \"Cinedor 1 (MovieBox)\", s2: \"Cinedor 2\", s3: \"Cinedor 3\", s4: \"Cinedor 4 (MovieNestBD)\", s5: \"Cinedor 5 (FilmSoo)\", s6: \"Cinedor 6 (MovieHubBD)\", rt: \"Embed server\", tv: \"Live TV\", al: \"AniList (anime check)\" };\n\n  function toast(t) { var el = $(\"toast\"); el.textContent = t; el.classList.remove(\"hide\"); clearTimeout(toast.t); toast.t = setTimeout(function () { el.classList.add(\"hide\"); }, 2200); }\n  function ago(ms) {\n    if (!ms) return \"never\";\n    var s = Math.round((Date.now() - ms) / 1000);\n    if (s < 60) return s + \"s ago\"; if (s < 3600) return Math.round(s / 60) + \"m ago\"; if (s < 86400) return Math.round(s / 3600) + \"h ago\";\n    return Math.round(s / 86400) + \"d ago\";\n  }\n  function when(ms) { return ms ? new Date(ms).toLocaleString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", hour: \"2-digit\", minute: \"2-digit\" }) : \"No end\"; }\n  function left(ms) {\n    if (!ms) return \"No end\";\n    var d = (ms - Date.now()) / 864e5;\n    if (d < 0) return \"Ended \" + Math.ceil(-d) + \" days ago\";\n    if (d < 1) return Math.max(1, Math.round(d * 24)) + \" hours left\";\n    return Math.ceil(d) + \" days left\";\n  }\n\n  function api(path, body) {\n    return fetch(\"/admin/api/\" + path, {\n      method: body ? \"POST\" : \"GET\", credentials: \"same-origin\",\n      headers: body ? { \"X-Admin\": \"1\", \"Content-Type\": \"application/json\" } : { \"X-Admin\": \"1\" },\n      body: body ? JSON.stringify(body) : undefined,\n    }).then(function (r) { return r.json().catch(function () { return { ok: false, error: \"Bad answer\" }; }).then(function (j) { if (r.status === 401 && j.error === \"login\") { showLogin(); throw new Error(\"login\"); } setLive(true); return j; }); },\n      function (e) { setLive(false); throw e; });\n  }\n  function setLive(ok) { $(\"liveDot\").className = \"dot\" + (ok ? \"\" : \" bad\"); $(\"liveText\").textContent = ok ? \"Live\" : \"Offline\"; }\n\n  // ---------- login ----------\n  function showLogin() { stopTimers(); $(\"appView\").classList.add(\"hide\"); $(\"loginView\").classList.remove(\"hide\"); $(\"pw\").focus(); }\n  function showApp() { $(\"loginView\").classList.add(\"hide\"); $(\"appView\").classList.remove(\"hide\"); go(tab); }\n  $(\"loginForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    $(\"loginErr\").textContent = \"\";\n    fetch(\"/admin/login\", { method: \"POST\", credentials: \"same-origin\", headers: { \"Content-Type\": \"application/json\" }, body: JSON.stringify({ password: $(\"pw\").value }) })\n      .then(function (r) { return r.json(); }).then(function (j) { if (j.ok) { $(\"pw\").value = \"\"; showApp(); } else $(\"loginErr\").textContent = j.error || \"Could not sign in\"; })\n      .catch(function () { $(\"loginErr\").textContent = \"No connection\"; });\n  });\n  $(\"logout\").addEventListener(\"click\", function () { fetch(\"/admin/logout\", { method: \"POST\", credentials: \"same-origin\" }).then(showLogin); });\n\n  // ---------- tabs ----------\n  function stopTimers() { timers.forEach(clearInterval); timers = []; }\n  function go(t) {\n    tab = t; stopTimers();\n    document.querySelectorAll(\".tab\").forEach(function (b) { b.classList.toggle(\"on\", b.getAttribute(\"data-t\") === t); });\n    document.querySelectorAll(\"section[data-p]\").forEach(function (s) { s.classList.toggle(\"hide\", s.getAttribute(\"data-p\") !== t); });\n    if (t === \"overview\") { loadOverview(); loadServers(true); timers.push(setInterval(loadOverview, 10000)); }\n    if (t === \"keys\") { loadKeys(); timers.push(setInterval(loadKeys, 15000)); }\n    if (t === \"live\") { lastLog = 0; $(\"logList\").innerHTML = \"\"; loadKeyNames().then(loadLogs); timers.push(setInterval(function () { if (!paused) loadLogs(); }, 3000)); }\n    if (t === \"servers\") { loadServers(); timers.push(setInterval(loadServers, 60000)); }\n    if (t === \"links\") loadLinks();\n    if (t === \"config\") loadConfig();\n    if (t === \"settings\") loadSettings();\n  }\n  $(\"tabs\").addEventListener(\"click\", function (e) { var b = e.target.closest(\".tab\"); if (b) go(b.getAttribute(\"data-t\")); });\n\n  function dbCheck(j) { var need = j && j.needDb; $(\"needDb\").classList.toggle(\"hide\", !need); return !need; }\n\n  // ---------- overview ----------\n  function loadOverview() {\n    api(\"overview\").then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      $(\"tToday\").textContent = fmt(j.today.n);\n      $(\"tTodayErr\").textContent = fmt(j.today.err) + \" with an error\";\n      $(\"tHour\").textContent = fmt(j.lastHour.n);\n      $(\"tHourMs\").textContent = j.lastHour.n ? \"about \" + fmt(j.lastHour.ms) + \" ms each\" : \"no requests\";\n      $(\"tKeys\").textContent = fmt(j.keys.active);\n      $(\"tKeysSub\").textContent = fmt(j.keys.expired) + \" expired, \" + fmt(j.keys.off) + \" off\";\n      drawChart(j.days);\n      list($(\"routes\"), j.routes.map(function (r) { return [r.route, r.n]; }));\n      list($(\"countries\"), j.countries.map(function (r) { return [r.country, r.n]; }));\n    }).catch(function () {});\n  }\n  function list(el, rows) {\n    if (!rows.length) { el.innerHTML = '<div class=\"empty\">Nothing yet<\/div>'; return; }\n    el.innerHTML = rows.map(function (r) { return '<div class=\"row\"><span class=\"name\">' + esc(r[0]) + '<\/span><span class=\"num\">' + fmt(r[1]) + \"<\/span><\/div>\"; }).join(\"\");\n  }\n  function drawChart(days) {\n    var max = Math.max.apply(null, days.map(function (d) { return d.n; }).concat([1]));\n    var c = $(\"chart\");\n    c.innerHTML = days.map(function (d, i) {\n      var h = d.n ? Math.max(2, Math.round(d.n / max * 100)) : 0;\n      return '<div class=\"bar\" data-i=\"' + i + '\"><i style=\"height:' + h + '%\"><\/i><\/div>';\n    }).join(\"\") + '<div class=\"tip hide\" id=\"tip\"><\/div>';\n    $(\"axis\").innerHTML = days.map(function (d, i) { return \"<span>\" + (i % 2 === 1 || days.length < 8 ? Number(d.day.slice(8)) : \"\") + \"<\/span>\"; }).join(\"\");\n    $(\"dayTable\").innerHTML = \"<tr><th>Day<\/th><th class='n'>Requests<\/th><th class='n'>Errors<\/th><\/tr>\" + days.slice().reverse().map(function (d) { return \"<tr><td>\" + esc(d.day) + \"<\/td><td class='n'>\" + fmt(d.n) + \"<\/td><td class='n'>\" + fmt(d.err) + \"<\/td><\/tr>\"; }).join(\"\");\n    var show = function (bar) {\n      var tip = $(\"tip\"); if (!bar) { tip.classList.add(\"hide\"); return; }\n      var d = days[Number(bar.getAttribute(\"data-i\"))];\n      c.querySelectorAll(\".bar\").forEach(function (b) { b.classList.toggle(\"on\", b === bar); });\n      tip.innerHTML = \"<b>\" + esc(new Date(d.day + \"T00:00:00\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\" })) + \"<\/b> &nbsp;\" + fmt(d.n) + \" requests, \" + fmt(d.err) + \" errors\";\n      tip.classList.remove(\"hide\");\n      var x = bar.offsetLeft + bar.offsetWidth / 2, w = tip.offsetWidth;\n      tip.style.left = Math.min(Math.max(x, w / 2), c.offsetWidth - w / 2) + \"px\";\n    };\n    c.onmousemove = function (e) { show(e.target.closest(\".bar\")); };\n    c.onclick = function (e) { show(e.target.closest(\".bar\")); };\n    c.onmouseleave = function () { show(null); c.querySelectorAll(\".bar\").forEach(function (b) { b.classList.remove(\"on\"); }); };\n  }\n\n  // ---------- keys ----------\n  var kDays = \"30\";\n  $(\"kDays\").addEventListener(\"click\", function (e) {\n    var b = e.target.closest(\".chip\"); if (!b) return;\n    kDays = b.getAttribute(\"data-d\");\n    $(\"kDays\").querySelectorAll(\".chip\").forEach(function (x) { x.classList.toggle(\"on\", x === b); });\n    $(\"kCustom\").classList.toggle(\"hide\", kDays !== \"c\");\n  });\n  $(\"newKey\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    var days = kDays === \"c\" ? Number($(\"kCustom\").value) : Number(kDays);\n    if (kDays === \"c\" && !(days > 0)) { toast(\"Type the number of days\"); return; }\n    api(\"keys/create\", { name: $(\"kName\").value, days: days, rate: $(\"kRate\").value, origins: $(\"kOrigins\").value }).then(function (j) {\n      if (!j.ok) { toast(j.error || \"Could not make the key\"); return; }\n      $(\"kName\").value = \"\"; $(\"kRate\").value = \"\"; $(\"kOrigins\").value = \"\";\n      toast(\"Key made\"); loadKeys();\n    }).catch(function () {});\n  });\n  $(\"kFilter\").addEventListener(\"change\", function () { loadKeys(); });\n  function loadKeys() {\n    api(\"keys\").then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      var f = $(\"kFilter\").value;\n      var ks = j.keys.filter(function (k) { return !f || k.state === f; });\n      var stateName = { active: \"Active\", expired: \"Expired\", off: \"Off\" };\n      $(\"keyList\").innerHTML = ks.length ? ks.map(function (k) {\n        return '<div class=\"key\" data-id=\"' + esc(k.id) + '\">' +\n          '<div class=\"head\"><span class=\"title\">' + esc(k.name) + '<\/span><span class=\"badge ' + k.state + '\">' + stateName[k.state] + \"<\/span><\/div>\" +\n          '<div class=\"code\"><code id=\"k_' + esc(k.id) + '\">' + esc(k.key) + '<\/code><button class=\"btn sm\" type=\"button\" data-copy=\"k_' + esc(k.id) + '\">Copy<\/button><\/div>' +\n          '<div class=\"meta\">' +\n          \"<div><span>Ends<\/span><b>\" + esc(when(k.expires)) + \"<\/b><\/div>\" +\n          \"<div><span>Time left<\/span><b>\" + esc(left(k.expires)) + \"<\/b><\/div>\" +\n          \"<div><span>Today<\/span><b>\" + fmt(k.today) + \"<\/b><\/div>\" +\n          \"<div><span>All time<\/span><b>\" + fmt(k.total) + \"<\/b><\/div>\" +\n          \"<div><span>Last used<\/span><b>\" + esc(ago(k.last)) + \"<\/b><\/div>\" +\n          \"<div><span>Per minute<\/span><b>\" + (k.rate ? fmt(k.rate) : \"Default\") + \"<\/b><\/div>\" +\n          '<div style=\"grid-column:span 2\"><span>Websites<\/span><b>' + esc(k.origins ? k.origins.split(\",\").join(\", \") : \"Any\") + \"<\/b><\/div>\" +\n          \"<\/div>\" +\n          '<div class=\"actions\">' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"toggle\" data-v=\"' + (k.enabled ? 0 : 1) + '\">' + (k.enabled ? \"Turn off\" : \"Turn on\") + \"<\/button>\" +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"add\" data-v=\"30\">+1 month<\/button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"add\" data-v=\"365\">+1 year<\/button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"days\">Set days<\/button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"never\">No end<\/button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"edit\">Edit<\/button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"new\">New key text<\/button>' +\n          '<button class=\"btn sm\" type=\"button\" data-a=\"del\">Delete<\/button>' +\n          \"<\/div><\/div>\";\n      }).join(\"\") : '<div class=\"empty\">No keys' + (f ? \" here\" : \" yet. Make one above.\") + \"<\/div>\";\n      var o = j.open || {};\n      $(\"openUse\").textContent = o.total ? \"Requests without a key: \" + fmt(o.today || 0) + \" today, \" + fmt(o.total) + \" in all.\" : \"\";\n    }).catch(function () {});\n  }\n  $(\"keyList\").addEventListener(\"click\", function (e) {\n    var b = e.target.closest(\"[data-a]\"); if (!b) return;\n    var id = b.closest(\".key\").getAttribute(\"data-id\"), a = b.getAttribute(\"data-a\"), v = b.getAttribute(\"data-v\");\n    var send = function (body, msg) { api(\"keys/update\", Object.assign({ id: id }, body)).then(function (j) { toast(j.ok ? msg : j.error || \"Could not save\"); loadKeys(); }).catch(function () {}); };\n    if (a === \"toggle\") send({ enabled: v === \"1\" }, v === \"1\" ? \"Key on\" : \"Key off\");\n    if (a === \"add\") send({ addDays: Number(v) }, \"Time added\");\n    if (a === \"never\") send({ never: true }, \"The key has no end now\");\n    if (a === \"days\") { var d = prompt(\"Days from now (0 = no end)\", \"30\"); if (d !== null && d !== \"\" && Number(d) >= 0) send({ setDays: Number(d) }, \"Saved\"); }\n    if (a === \"edit\") {\n      var name = prompt(\"Name\", b.closest(\".key\").querySelector(\".title\").textContent); if (name === null) return;\n      var rate = prompt(\"Requests per minute (empty = default)\", \"\"); if (rate === null) return;\n      var orig = prompt(\"Only these websites (comma between, empty = any)\", \"\"); if (orig === null) return;\n      send({ name: name, rate: rate, origins: orig }, \"Saved\");\n    }\n    if (a === \"new\" && confirm(\"Make new key text? The old text stops working at once.\")) send({ newKey: true }, \"New key text made\");\n    if (a === \"del\" && confirm(\"Delete this key? Apps using it stop working.\")) api(\"keys/delete\", { id: id }).then(function () { toast(\"Key deleted\"); loadKeys(); }).catch(function () {});\n  });\n\n  // ---------- live requests ----------\n  function loadKeyNames() {\n    return api(\"keys\").then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      keyNames = { open: \"No key\", \"-\": \"Refused\" };\n      j.keys.forEach(function (k) { keyNames[k.id] = k.name; });\n      var sel = $(\"lKey\"), cur = sel.value;\n      sel.innerHTML = '<option value=\"\">All keys<\/option><option value=\"open\">No key<\/option><option value=\"-\">Refused<\/option>' + j.keys.map(function (k) { return '<option value=\"' + esc(k.id) + '\">' + esc(k.name) + \"<\/option>\"; }).join(\"\");\n      sel.value = cur;\n    }).catch(function () {});\n  }\n  function loadLogs() {\n    var q = \"logs?after=\" + lastLog + \"&kid=\" + encodeURIComponent($(\"lKey\").value) + \"&status=\" + $(\"lStatus\").value;\n    api(q).then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      if (!j.logs.length) { if (!$(\"logList\").children.length) $(\"logList\").innerHTML = '<div class=\"empty\" id=\"noLogs\">No requests yet<\/div>'; return; }\n      var nl = $(\"noLogs\"); if (nl) nl.remove();\n      lastLog = Math.max(lastLog, j.logs[0].id);\n      var html = j.logs.map(function (l) {\n        var ok = l.status < 400;\n        return '<div class=\"log\"><span class=\"st ' + (ok ? \"ok\" : \"bad\") + '\">' + l.status + '<\/span><span class=\"what\">' + esc(l.route) + (l.q ? '<span class=\"muted\"> ?' + esc(l.q) + \"<\/span>\" : \"\") + '<\/span><span class=\"when\">' + new Date(l.at).toLocaleTimeString(\"en-GB\") + \"<\/span>\" +\n          '<span><\/span><span class=\"sub\">' + esc(l.kname || keyNames[l.kid] || l.kid) + \" \u00b7 \" + fmt(l.ms) + \" ms\" + (l.country ? \" \u00b7 \" + esc(l.country) : \"\") + \"<\/span><\/div>\";\n      }).join(\"\");\n      var box = $(\"logList\");\n      box.insertAdjacentHTML(\"afterbegin\", html);\n      while (box.children.length > 300) box.lastChild.remove();\n    }).catch(function () {});\n  }\n  [\"lKey\", \"lStatus\"].forEach(function (id) { $(id).addEventListener(\"change\", function () { lastLog = 0; $(\"logList\").innerHTML = \"\"; loadLogs(); }); });\n  $(\"lPause\").addEventListener(\"click\", function () { paused = !paused; this.textContent = paused ? \"Resume\" : \"Pause\"; });\n\n  // ---------- servers ----------\n  var settings = {};\n  function loadServers(tilesOnly) {\n    if (!tilesOnly) $(\"srvList\").innerHTML = '<div class=\"empty\">Checking\u2026<\/div>';\n    api(\"servers\").then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      var mine = j.servers.filter(function (s) { return !s.byApp; });\n      var up = mine.filter(function (s) { return s.ok; }).length;\n      $(\"tSrv\").textContent = up + \" / \" + mine.length;\n      var down = mine.filter(function (s) { return !s.ok; }).map(function (s) { return s.name; });\n      $(\"tSrvSub\").textContent = down.length ? \"Not answering: \" + down.join(\", \") : \"All answering\";\n      if (tilesOnly) return;\n      $(\"srvList\").innerHTML = j.servers.map(function (s) {\n        var sw = s.id !== \"al\" ? '<label class=\"switch\" title=\"On in the API\"><input type=\"checkbox\" data-sv=\"' + s.id + '\"' + (s.switchedOff ? \"\" : \" checked\") + \"><span><\/span><\/label>\" : \"\";\n        if (s.byApp) return '<div class=\"srv\"><span class=\"dot off\"><\/span><div class=\"name\">' + esc(s.name) + \"<small>\" + esc(s.note) + \"<\/small><\/div><\/div>\";\n        return '<div class=\"srv\"><span class=\"dot' + (s.ok ? \"\" : \" bad\") + '\"><\/span><div class=\"name\">' + esc(s.name) +\n          \"<small>\" + (s.ok ? \"Working\" : \"Not answering\") + \" \u00b7 \" + fmt(s.ms) + \" ms\" + (s.note ? \" \u00b7 \" + esc(s.note) : \"\") + (s.switchedOff ? \" \u00b7 switched off in the API\" : \"\") + \"<\/small><\/div>\" + sw + \"<\/div>\";\n      }).join(\"\");\n    }).catch(function () {});\n  }\n  $(\"sCheck\").addEventListener(\"click\", function () { loadServers(); });\n  $(\"srvList\").addEventListener(\"change\", function (e) {\n    var i = e.target.closest(\"[data-sv]\"); if (!i) return;\n    var body = {}; body[\"off_\" + i.getAttribute(\"data-sv\")] = !i.checked;\n    api(\"settings\", body).then(function (j) { toast(j.ok ? (i.checked ? \"Server on\" : \"Server off\") : \"Could not save\"); loadServers(); }).catch(function () {});\n  });\n\n  // ---------- test ----------\n  $(\"tryChips\").addEventListener(\"click\", function (e) { var b = e.target.closest(\".chip\"); if (!b) return; $(\"tryPath\").value = b.getAttribute(\"data-p\"); runTry(); });\n  $(\"tryForm\").addEventListener(\"submit\", function (e) { e.preventDefault(); runTry(); });\n  function runTry() {\n    var p = $(\"tryPath\").value.trim() || \"/home\";\n    $(\"tryInfo\").textContent = \"Running\u2026\"; $(\"tryOut\").classList.add(\"hide\"); $(\"tryCards\").innerHTML = \"\";\n    api(\"try?path=\" + encodeURIComponent(p)).then(function (j) {\n      if (!dbCheck(j)) return;\n      if (!j.ok) { $(\"tryInfo\").textContent = j.error || \"Error\"; return; }\n      var b = j.body || {};\n      var items = b.items || (b.sections ? [].concat.apply([], b.sections.map(function (s) { return s.items; })) : []);\n      $(\"tryInfo\").textContent = \"Took \" + fmt(j.ms) + \" ms\" + (items.length ? \" \u00b7 \" + fmt(items.length) + \" titles\" : \"\") + (b.channels ? \" \u00b7 \" + fmt(b.channels.length) + \" channels\" : \"\") + (b.ok === false ? \" \u00b7 \" + (b.error || \"\") : \"\");\n      $(\"tryCards\").innerHTML = items.length ? '<div class=\"rows\" style=\"margin-top:10px\">' + items.slice(0, 12).map(function (it) {\n        return '<div class=\"row\"><span class=\"badge\">' + esc(it.src) + '<\/span><span class=\"name\">' + esc(it.name || it.title) + '<\/span><span class=\"num\">' + esc(it.year || \"\") + \"<\/span><\/div>\";\n      }).join(\"\") + \"<\/div>\" : \"\";\n      var out = $(\"tryOut\"); out.textContent = JSON.stringify(b, null, 2).slice(0, 60000); out.classList.remove(\"hide\");\n    }).catch(function () { $(\"tryInfo\").textContent = \"No connection\"; });\n  }\n\n  // ---------- settings ----------\n  function loadSettings() {\n    api(\"overview\").then(function (j) {\n      if (!dbCheck(j) || !j.ok) return;\n      settings = j.settings || {};\n      document.querySelectorAll(\"[data-s]\").forEach(function (i) { i.checked = settings[i.getAttribute(\"data-s\")] === \"1\"; });\n      $(\"sRate\").value = settings.rate || 300;\n    }).catch(function () {});\n  }\n  document.querySelectorAll(\"[data-s]\").forEach(function (i) {\n    i.addEventListener(\"change\", function () {\n      var k = i.getAttribute(\"data-s\");\n      if (k === \"api_off\" && i.checked && !confirm(\"Pause the API for every app and website?\")) { i.checked = false; return; }\n      var body = {}; body[k] = i.checked;\n      api(\"settings\", body).then(function (j) { toast(j.ok ? \"Saved\" : \"Could not save\"); }).catch(function () {});\n    });\n  });\n  $(\"sRate\").addEventListener(\"change\", function () { api(\"settings\", { rate: $(\"sRate\").value }).then(function (j) { toast(j.ok ? \"Saved\" : \"Could not save\"); }).catch(function () {}); });\n  $(\"clearLog\").addEventListener(\"click\", function () { if (confirm(\"Delete the whole request log?\")) api(\"logs/clear\", {}).then(function () { toast(\"Log cleared\"); }).catch(function () {}); });\n  $(\"apiBase\").textContent = location.origin;\n\n  // ---------- links ----------\n  function linkState(l) { return l.status === \"revoked\" ? \"revoked\" : l.expires_at && l.expires_at < Date.now() ? \"expired\" : \"active\"; }\n  function loadLinks() {\n    $(\"linkList\").innerHTML = '<div class=\"empty\">Loading\u2026<\/div>';\n    api(\"links\").then(function (j) {\n      if (!dbCheck(j)) return;\n      if (!j.ok) { $(\"linkList\").innerHTML = '<div class=\"empty\">' + esc(j.error || \"Could not load\") + \"<\/div>\"; return; }\n      var f = $(\"lnFilter\").value;\n      var list = (j.links || []).filter(function (l) { return !f || linkState(l) === f; });\n      if (!list.length) { $(\"linkList\").innerHTML = '<div class=\"empty\">No links.<\/div>'; return; }\n      $(\"linkList\").innerHTML = list.map(function (l) {\n        var st = linkState(l);\n        return '<div class=\"srv\"><span class=\"dot' + (st === \"active\" ? \"\" : st === \"expired\" ? \" off\" : \" bad\") + '\"><\/span><div class=\"name\">' + esc(l.title) +\n          \" <span class=\\\"badge\\\">\" + esc(l.src) + \"<\/span><small>\" + esc(st) + \" \u00b7 made \" + ago(l.created_at) + \" \u00b7 \" + left(l.expires_at) + \" \u00b7 \" + fmt(l.click_count) + \" clicks\" +\n          (l.last_clicked_at ? \" \u00b7 last \" + ago(l.last_clicked_at) : \"\") + \" \u00b7 id \" + esc(l.link_id) + \"<\/small><\/div>\" +\n          (st === \"active\" ? '<button class=\"btn sm\" type=\"button\" data-rv=\"' + esc(l.link_id) + '\">Revoke<\/button>' : \"\") + \"<\/div>\";\n      }).join(\"\");\n    }).catch(function () {});\n  }\n  $(\"lnFilter\").addEventListener(\"change\", loadLinks);\n  $(\"lnReload\").addEventListener(\"click\", loadLinks);\n  $(\"linkList\").addEventListener(\"click\", function (e) {\n    var b = e.target.closest(\"[data-rv]\"); if (!b) return;\n    if (!confirm(\"Revoke this link? It stops working at once.\")) return;\n    api(\"links/revoke\", { id: b.getAttribute(\"data-rv\") }).then(function (j) { toast(j.ok ? \"Link revoked\" : j.error || \"Could not save\"); loadLinks(); }).catch(function () {});\n  });\n\n  // ---------- app config ----------\n  function loadConfig() {\n    $(\"cfgErr\").textContent = \"\";\n    api(\"config\").then(function (j) {\n      if (!dbCheck(j)) return;\n      if (!j.ok) { $(\"cfgErr\").textContent = j.error || \"Could not load\"; return; }\n      $(\"cfgText\").value = JSON.stringify(j.config, null, 2);\n    }).catch(function () {});\n  }\n  $(\"cfgReload\").addEventListener(\"click\", loadConfig);\n  $(\"cfgSave\").addEventListener(\"click\", function () {\n    var obj;\n    $(\"cfgErr\").textContent = \"\";\n    try { obj = JSON.parse($(\"cfgText\").value); } catch (e) { $(\"cfgErr\").textContent = \"Not valid JSON: \" + e.message; return; }\n    if (!obj || typeof obj !== \"object\" || Array.isArray(obj)) { $(\"cfgErr\").textContent = \"The config must be one { ... } object.\"; return; }\n    api(\"config/save\", { config: obj }).then(function (j) {\n      if (!j.ok) { $(\"cfgErr\").textContent = j.error || \"Could not save\"; return; }\n      toast(\"Saved\"); $(\"cfgText\").value = JSON.stringify(j.config, null, 2);\n    }).catch(function () {});\n  });\n  $(\"cfgReset\").addEventListener(\"click\", function () {\n    if (!confirm(\"Remove every change and go back to the default config?\")) return;\n    api(\"config/save\", { reset: true }).then(function (j) { toast(j.ok ? \"Back to defaults\" : j.error || \"Could not save\"); if (j.ok) $(\"cfgText\").value = JSON.stringify(j.config, null, 2); }).catch(function () {});\n  });\n\n  // ---------- copy ----------\n  document.addEventListener(\"click\", function (e) {\n    var b = e.target.closest(\"[data-copy]\"); if (!b) return;\n    var t = $(b.getAttribute(\"data-copy\")).textContent;\n    (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(function () { toast(\"Copied\"); }, function () { prompt(\"Copy this:\", t); });\n  });\n\n  // Start: signed in already?\n  api(\"overview\").then(function () { showApp(); }).catch(function () {});\n})();\n<\/script>\n<\/body>\n<\/html>\n";
 
 // ---------- Remote JSON Config, Stream Proxy & Standalone Watch Player ----------
 
@@ -1907,6 +2188,11 @@ async function applyWorkerPlayerLock(payload, originBase, epParams) {
       bestStream: payload.episode.bestStream ? await lockSt(payload.episode.bestStream) : null,
     };
   }
+  if (Array.isArray(payload.episodes)) {
+    out.episodes = await Promise.all(payload.episodes.map(async (ep) => (ep && Array.isArray(ep.streams)
+      ? { ...ep, streams: await Promise.all(ep.streams.map(lockSt)), bestStream: ep.bestStream ? await lockSt(ep.bestStream) : (ep.bestStream || null) }
+      : ep)));
+  }
   return out;
 }
 
@@ -2054,7 +2340,28 @@ async function handleStreamProxy(request, url, cors) {
   return new Response(request.method === "HEAD" ? null : passthroughBody, { status: up.status, headers: outHeaders });
 }
 
-function renderWatchPlayerPage(url) {
+// The player page resolves the video on the server and puts the (signed) streams into the page,
+// so it works while "Key required" is on and no API key ever reaches the browser.
+async function preloadWatchData(url, ctx) {
+  const p = url.searchParams;
+  const src = String(p.get("src") || "").trim().toLowerCase();
+  const id = String(p.get("id") || "").trim();
+  if (p.get("url") || !id || !/^(s[1-6]|rt)$/.test(src)) return null;
+  try {
+    await loadSettings();
+    const se = Number(p.get("se") || 0), ep = Number(p.get("ep") || 0);
+    const isEp = se > 0 && ep > 0;
+    const body = isEp ? await ROUTES["/u/episode"](p, ctx) : await ROUTES["/u/resolve"](p, ctx);
+    if (!body || !body.ok) return { ok: false, error: (body && body.error) || "Could not find this video." };
+    return await applyWorkerPlayerLock(body, url.origin, isEp ? p : null);
+  } catch (e) {
+    return { ok: false, error: "Could not load this video right now." };
+  }
+}
+
+async function renderWatchPlayerPage(url, ctx) {
+  const preData = await preloadWatchData(url, ctx);
+  const preJson = JSON.stringify(preData).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
   const esc = (s) => String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const cfg = getWorkerRemoteConfig(url.origin);
   const accent = /^#[0-9a-fA-F]{6}$/.test(cfg.player.accentColor) ? cfg.player.accentColor : "#E50914";
@@ -2081,6 +2388,7 @@ select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;bo
   <div id="bar"><select id="q" hidden></select><a id="dl" class="btn" hidden download>Download</a></div>
   <div id="msg">Preparing player...</div>
 </div>
+<script type="application/json" id="cd-data">${preJson}</script>
 <script>
 (async function(){
   const p = new URLSearchParams(location.search);
@@ -2116,12 +2424,15 @@ select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;bo
   }
   const src = p.get('src') || 's1', id = p.get('id') || '';
   if(!id){ msg.textContent = 'Missing video id or url parameter.'; return; }
-  const r = await fetch('/u/resolve?src=' + encodeURIComponent(src) + '&id=' + encodeURIComponent(id) + '&name=' + encodeURIComponent(p.get('name') || ''));
-  const data = await r.json();
-  if(!data || !data.ok){ msg.textContent = (data && data.error) || 'Failed to resolve media.'; return; }
-  titleEl.textContent = (data.item && (data.item.name || data.item.title)) || id;
-  streams = (data.streamOptions || []).filter(s => s.type === 'mp4' || s.type === 'hls');
-  if(!streams.length && data.episodes && data.episodes[0]){ streams = (data.episodes[0].streams || []).filter(s => s.type === 'mp4' || s.type === 'hls'); }
+  let data = null;
+  try { data = JSON.parse(document.getElementById('cd-data').textContent || 'null'); } catch (e) { data = null; }
+  if(!data){ msg.textContent = 'Failed to resolve media.'; return; }
+  if(!data.ok){ msg.textContent = data.error || 'Failed to resolve media.'; return; }
+  titleEl.textContent = (data.item && (data.item.name || data.item.title)) || p.get('name') || id;
+  const playable = (list) => (list || []).filter(s => s && s.url && (s.type === 'mp4' || s.type === 'hls') && !/\\.mkv(\\?|%3F|&|$)/i.test(s.url));
+  streams = playable(data.streamOptions);
+  if(!streams.length && data.episode){ streams = playable(data.episode.streams); if(data.episode.season && data.episode.episode) titleEl.textContent += ' · S' + String(data.episode.season).padStart(2,'0') + 'E' + String(data.episode.episode).padStart(2,'0'); }
+  if(!streams.length && data.episodes && data.episodes[0]){ streams = playable(data.episodes[0].streams); }
   if(!streams.length){ msg.textContent = 'No direct playable MP4/HLS stream found.'; return; }
   if(streams.length > 1){
     q.hidden = false;
