@@ -325,7 +325,7 @@ async function checkKey(key, origin) {
     else {
       try { await schema(); row = await DB.prepare("SELECT * FROM keys WHERE key = ?").bind(key).first(); } catch (e) { row = null; }
       keyMem.set(key, { at: Date.now(), row });
-      if (keyMem.size > 2000) keyMem.clear(); keySitesCache.at = 0;
+      if (keyMem.size > 2000) keyMem.clear();
     }
   }
   if (!row) return need ? { ok: false, status: 401, error: "Wrong API key", id: "-" } : { ok: true, id: "open" };
