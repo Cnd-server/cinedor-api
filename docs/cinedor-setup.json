@@ -1,0 +1,67 @@
+{
+  "name": "CINEDOR API",
+  "version": "2.6.5",
+  "baseUrl": "https://official.cinedor-api.workers.dev",
+  "auth": {
+    "header": "X-Api-Key",
+    "value": "PUT_YOUR_API_KEY_HERE",
+    "note": "Make a key at /admin > Keys. Websites: fill 'Only these websites'. Apps: leave it empty and use a separate key."
+  },
+  "appStart": {
+    "config": "GET /config",
+    "health": "GET /health",
+    "checks": [
+      "If maintenanceMode is true, show maintenanceMessage and stop",
+      "If notice.enabled, show notice.title and notice.message",
+      "If your app version is below appUpdate.minVersion, ask to update at appUpdate.updateUrl"
+    ]
+  },
+  "endpoints": {
+    "home": "GET /home",
+    "list": "GET /list?cat={cat}&page={page}",
+    "categories": [
+      "new",
+      "movies",
+      "series",
+      "anime",
+      "bangla",
+      "hindi",
+      "korean",
+      "hollywood"
+    ],
+    "search": "GET /search?q={text}",
+    "open": "GET /u/resolve?src={src}&id={id}&name={name}&year={year}&kind={kind}",
+    "episode": "GET /u/episode?src={src}&id={id}&se={season}&ep={episode}&name={name}",
+    "liveTv": "GET /tv",
+    "downloadLink": "POST /links/generate  body: {\"src\":\"{src}\",\"externalId\":\"{id}\",\"title\":\"{name}\",\"poster\":\"{poster}\",\"year\":\"{year}\",\"kind\":\"{kind}\"}  then open baseUrl + link.url"
+  },
+  "player": {
+    "page": "{baseUrl}/watch?src={src}&id={id}&name={name}",
+    "episodePage": "{baseUrl}/watch?src={src}&id={id}&name={name}&se={season}&ep={episode}",
+    "iframe": "<iframe src=\"{playerUrl}\" allow=\"autoplay; fullscreen; picture-in-picture\" allowfullscreen style=\"width:100%;aspect-ratio:16/9;border:0\"></iframe>",
+    "nativePlayer": "Play streamOptions[].url from /u/resolve (type mp4 or hls). Signed, works about 3 hours: open the title again to get fresh links."
+  },
+  "itemFields": {
+    "src": "server",
+    "id": "keep it to open the title",
+    "name": "clean name",
+    "year": "year",
+    "poster": "image link",
+    "kind": "movie / series / anime"
+  },
+  "servers": {
+    "s1": "Cinedor 1 (MovieBox)",
+    "s2": "Cinedor 2",
+    "s3": "Cinedor 3",
+    "s4": "Cinedor 4 (MovieNestBD)",
+    "s5": "Cinedor 5 (FilmSoo)",
+    "s6": "Cinedor 6 (MovieHubBD)",
+    "rt": "Cinedor Stream Server"
+  },
+  "errors": {
+    "401": "Key missing or wrong",
+    "403": "Key off, expired, or this website is not allowed for the key",
+    "429": "Too many requests, wait a minute",
+    "503": "Database missing on the worker"
+  }
+}

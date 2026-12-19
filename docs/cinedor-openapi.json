@@ -1,0 +1,1161 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "CINEDOR API",
+    "version": "2.6.5",
+    "description": "Movies, series, anime, Bangla titles and live TV from 6 servers in one API. Send your key in the X-Api-Key header. Make keys at /admin > Keys."
+  },
+  "servers": [
+    {
+      "url": "https://official.cinedor-api.workers.dev"
+    }
+  ],
+  "security": [
+    {
+      "ApiKey": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "Status"
+    },
+    {
+      "name": "Browse"
+    },
+    {
+      "name": "Play"
+    },
+    {
+      "name": "Download links"
+    },
+    {
+      "name": "Live TV"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "Status"
+        ],
+        "summary": "Is the API up?",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Up",
+            "content": {
+              "application/json": {
+                "example": {
+                  "ok": true,
+                  "name": "Cinedor API",
+                  "version": "2.6.5"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/config": {
+      "get": {
+        "tags": [
+          "Status"
+        ],
+        "summary": "App settings (maintenance, notice, app update, player, ads)",
+        "description": "Read this when your app starts. Change it at /admin > App config.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "fresh",
+            "in": "query",
+            "required": false,
+            "description": "1 = skip the 60 second cache",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Config",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/home": {
+      "get": {
+        "tags": [
+          "Browse"
+        ],
+        "summary": "Home page: latest titles from all servers",
+        "parameters": [
+          {
+            "name": "src",
+            "in": "query",
+            "required": false,
+            "description": "Only this server (leave empty for all servers)",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "s1",
+                "s2",
+                "s3",
+                "s4",
+                "s5",
+                "s6",
+                "rt"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "sections": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "items": {
+                            "type": "array",
+                            "items": {
+                              "$ref": "#/components/schemas/Item"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoKey"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          }
+        }
+      }
+    },
+    "/list": {
+      "get": {
+        "tags": [
+          "Browse"
+        ],
+        "summary": "Titles by category, page by page",
+        "parameters": [
+          {
+            "name": "cat",
+            "in": "query",
+            "required": false,
+            "description": "Category",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "new",
+                "movies",
+                "series",
+                "anime",
+                "bangla",
+                "hindi",
+                "korean",
+                "hollywood"
+              ]
+            },
+            "example": "new"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "description": "Page number, starts at 1",
+            "schema": {
+              "type": "integer"
+            },
+            "example": 1
+          },
+          {
+            "name": "src",
+            "in": "query",
+            "required": false,
+            "description": "Only this server (leave empty for all servers)",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "s1",
+                "s2",
+                "s3",
+                "s4",
+                "s5",
+                "s6",
+                "rt"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Titles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "cat": {
+                      "type": "string"
+                    },
+                    "page": {
+                      "type": "integer"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Item"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoKey"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          }
+        }
+      }
+    },
+    "/search": {
+      "get": {
+        "tags": [
+          "Browse"
+        ],
+        "summary": "Search by name (2 letters or more)",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "description": "What to search",
+            "schema": {
+              "type": "string"
+            },
+            "example": "avatar"
+          },
+          {
+            "name": "src",
+            "in": "query",
+            "required": false,
+            "description": "Only this server (leave empty for all servers)",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "s1",
+                "s2",
+                "s3",
+                "s4",
+                "s5",
+                "s6",
+                "rt"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Results",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Item"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoKey"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          }
+        }
+      }
+    },
+    "/u/resolve": {
+      "get": {
+        "tags": [
+          "Play"
+        ],
+        "summary": "Open a title: player link, streams, downloads, seasons",
+        "description": "Pass src, id, name, year and kind exactly as they came in an Item. Easiest use: show playerUrl in a WebView or iframe. For a native player (ExoPlayer, AVPlayer) play streamOptions[].url; it is a signed link that works for about 3 hours.",
+        "parameters": [
+          {
+            "name": "src",
+            "in": "query",
+            "required": true,
+            "description": "Item src",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "s1",
+                "s2",
+                "s3",
+                "s4",
+                "s5",
+                "s6",
+                "rt"
+              ]
+            },
+            "example": "s2"
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "description": "Item id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "description": "Item name",
+            "schema": {
+              "type": "string"
+            },
+            "example": "Avatar"
+          },
+          {
+            "name": "year",
+            "in": "query",
+            "required": false,
+            "description": "Item year",
+            "schema": {
+              "type": "string"
+            },
+            "example": "2009"
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "description": "Item kind",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "movie",
+                "series",
+                "anime"
+              ]
+            },
+            "example": "movie"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Title",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resolved"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoKey"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          }
+        }
+      }
+    },
+    "/u/episode": {
+      "get": {
+        "tags": [
+          "Play"
+        ],
+        "summary": "One episode of a series",
+        "parameters": [
+          {
+            "name": "src",
+            "in": "query",
+            "required": true,
+            "description": "Item src",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "s1",
+                "s2",
+                "s3",
+                "s4",
+                "s5",
+                "s6",
+                "rt"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "description": "Item id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "se",
+            "in": "query",
+            "required": true,
+            "description": "Season number",
+            "schema": {
+              "type": "integer"
+            },
+            "example": 1
+          },
+          {
+            "name": "ep",
+            "in": "query",
+            "required": true,
+            "description": "Episode number",
+            "schema": {
+              "type": "integer"
+            },
+            "example": 1
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "description": "Item name",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Episode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "playerUrl": {
+                      "type": "string",
+                      "description": "Cinedor player for this episode"
+                    },
+                    "episode": {
+                      "$ref": "#/components/schemas/Episode"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoKey"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          }
+        }
+      }
+    },
+    "/watch": {
+      "get": {
+        "tags": [
+          "Play"
+        ],
+        "summary": "The CINEDOR player page (HTML). Open in a browser, WebView or iframe.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "src",
+            "in": "query",
+            "required": true,
+            "description": "Item src",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "s1",
+                "s2",
+                "s3",
+                "s4",
+                "s5",
+                "s6",
+                "rt"
+              ]
+            }
+          },
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "description": "Item id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "description": "Title name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "se",
+            "in": "query",
+            "required": false,
+            "description": "Season (series only)",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "ep",
+            "in": "query",
+            "required": false,
+            "description": "Episode (series only)",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "HTML player page",
+            "content": {
+              "text/html": {}
+            }
+          }
+        }
+      }
+    },
+    "/links/generate": {
+      "post": {
+        "tags": [
+          "Download links"
+        ],
+        "summary": "Make a CINEDOR download page link (/d/...)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "src",
+                  "externalId",
+                  "title"
+                ],
+                "properties": {
+                  "src": {
+                    "type": "string",
+                    "enum": [
+                      "s1",
+                      "s2",
+                      "s3",
+                      "s4",
+                      "s5",
+                      "s6",
+                      "rt"
+                    ]
+                  },
+                  "externalId": {
+                    "type": "string",
+                    "description": "Item id"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "poster": {
+                    "type": "string"
+                  },
+                  "year": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string"
+                  },
+                  "ttlSeconds": {
+                    "type": "integer",
+                    "description": "How long the link works. 0 = no end. Empty = the default set in /admin > Settings."
+                  }
+                }
+              },
+              "example": {
+                "src": "s2",
+                "externalId": "/movie/avatar",
+                "title": "Avatar",
+                "year": "2009",
+                "kind": "movie",
+                "ttlSeconds": 86400
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Link. Open BASE_URL + link.url",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "link": {
+                      "type": "object",
+                      "properties": {
+                        "link_id": {
+                          "type": "string"
+                        },
+                        "url": {
+                          "type": "string",
+                          "example": "/d/cd_ab12cd34ef?token=..."
+                        },
+                        "expires_at": {
+                          "type": "integer",
+                          "description": "ms time, 0 = no end"
+                        },
+                        "status": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoKey"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          }
+        }
+      }
+    },
+    "/links/verify": {
+      "get": {
+        "tags": [
+          "Download links"
+        ],
+        "summary": "Check a download link and get its files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "description": "link_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "token",
+            "in": "query",
+            "required": true,
+            "description": "token from the link",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Link and media",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "link": {
+                      "type": "object"
+                    },
+                    "media": {
+                      "$ref": "#/components/schemas/Resolved"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoKey"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          }
+        }
+      }
+    },
+    "/tv": {
+      "get": {
+        "tags": [
+          "Live TV"
+        ],
+        "summary": "Live TV channels",
+        "responses": {
+          "200": {
+            "description": "Channels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "count": {
+                      "type": "integer"
+                    },
+                    "channels": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "logo": {
+                            "type": "string"
+                          },
+                          "group": {
+                            "type": "string"
+                          },
+                          "url": {
+                            "type": "string",
+                            "description": "HLS (.m3u8) link"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoKey"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          }
+        }
+      }
+    },
+    "/token": {
+      "get": {
+        "tags": [
+          "Status"
+        ],
+        "summary": "Short token for X-Token header (only if 'Require token' is on in /admin > Settings)",
+        "responses": {
+          "200": {
+            "description": "Token, works 10 minutes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "token": {
+                      "type": "string"
+                    },
+                    "expires": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NoKey"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "ApiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Api-Key",
+        "description": "Your key from /admin > Keys"
+      }
+    },
+    "responses": {
+      "NoKey": {
+        "description": "Key missing, wrong, off, expired, or this website is not allowed for the key",
+        "content": {
+          "application/json": {
+            "example": {
+              "ok": false,
+              "error": "API key needed (X-Api-Key header)"
+            }
+          }
+        }
+      },
+      "TooMany": {
+        "description": "Too many requests, wait a minute",
+        "content": {
+          "application/json": {
+            "example": {
+              "ok": false,
+              "error": "Too many requests, wait a minute"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Item": {
+        "type": "object",
+        "description": "One title. Keep src and id: you need them to open it.",
+        "properties": {
+          "src": {
+            "type": "string",
+            "example": "s2"
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "Clean name"
+          },
+          "year": {
+            "type": "string"
+          },
+          "poster": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "series",
+              "anime"
+            ]
+          },
+          "lang": {
+            "type": "string"
+          },
+          "dub": {
+            "type": "boolean"
+          },
+          "also": {
+            "type": "array",
+            "description": "Same title on other servers",
+            "items": {
+              "type": "object",
+              "properties": {
+                "src": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Stream": {
+        "type": "object",
+        "properties": {
+          "src": {
+            "type": "string"
+          },
+          "serverName": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "mp4",
+              "hls",
+              "embed"
+            ],
+            "description": "embed = another site's player page"
+          },
+          "quality": {
+            "type": "string",
+            "example": "1080p"
+          },
+          "language": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "playerUrl": {
+            "type": "string"
+          }
+        }
+      },
+      "Download": {
+        "type": "object",
+        "properties": {
+          "src": {
+            "type": "string"
+          },
+          "quality": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string",
+            "example": "MP4"
+          },
+          "size": {
+            "type": "string"
+          },
+          "language": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "verified": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Episode": {
+        "type": "object",
+        "properties": {
+          "season": {
+            "type": "integer"
+          },
+          "episode": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "streams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Stream"
+            }
+          },
+          "downloads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Download"
+            }
+          }
+        }
+      },
+      "Resolved": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "item": {
+            "$ref": "#/components/schemas/Item"
+          },
+          "synopsis": {
+            "type": "string"
+          },
+          "playerUrl": {
+            "type": "string",
+            "description": "Cinedor player page for this title"
+          },
+          "qualities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "languages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "bestStream": {
+            "$ref": "#/components/schemas/Stream"
+          },
+          "bestDownload": {
+            "$ref": "#/components/schemas/Download"
+          },
+          "streamOptions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Stream"
+            }
+          },
+          "downloadOptions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Download"
+            }
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "season": {
+                  "type": "integer"
+                },
+                "episodeCount": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Episode"
+            }
+          }
+        }
+      },
+      "Config": {
+        "type": "object",
+        "properties": {
+          "appName": {
+            "type": "string"
+          },
+          "apiBaseUrl": {
+            "type": "string"
+          },
+          "maintenanceMode": {
+            "type": "boolean"
+          },
+          "maintenanceMessage": {
+            "type": "string"
+          },
+          "requireApiKey": {
+            "type": "boolean"
+          },
+          "features": {
+            "type": "object"
+          },
+          "servers": {
+            "type": "object"
+          },
+          "player": {
+            "type": "object"
+          },
+          "appUpdate": {
+            "type": "object",
+            "properties": {
+              "latestVersion": {
+                "type": "string"
+              },
+              "minVersion": {
+                "type": "string"
+              },
+              "forceUpdate": {
+                "type": "boolean"
+              },
+              "updateUrl": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "notice": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "title": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "ctaText": {
+                "type": "string"
+              },
+              "ctaUrl": {
+                "type": "string"
+              }
+            }
+          },
+          "ads": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  }
+}
