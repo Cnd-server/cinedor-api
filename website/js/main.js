@@ -755,40 +755,18 @@ async function titlePage(src, path) {
     } catch (e) {}
   };
 
-  // Downloads: one Cinedor download page for the whole title (every quality and every episode),
-  // and the saved files carry the Cinedor name. The page is made when the button is pressed.
+  // Downloads: each quality is a button that starts its file at once (with the Cinedor name).
+  // For a series the box shows the files of the chosen episode. The download page has everything.
+  let drawFiles = () => {};
   if (hasDl) {
     const box = document.getElementById("fileList");
-    const fl = (api.files || []).slice().sort((a, b) => qNum(b.quality) - qNum(a.quality));
     const sub = (f) => [f.mkv ? "MKV" : f.format && f.format !== "PAGE" ? f.format : "", f.size].filter(Boolean).join(" · ");
-    box.innerHTML = (fl.length ? '<div class="files">' + fl.slice(0, 8).map((f, n) => '<button class="file" type="button" data-f="' + n + '" style="width:100%;text-align:left;cursor:pointer;font:inherit;color:inherit"><div><b>' + esc(f.quality) + "</b><br><span>" + esc(sub(f) || "MP4") + '</span></div><span style="margin-left:auto;color:var(--red,#e50914)">' + icon.down + "</span></button>").join("") + "</div>"
-      : '<p class="note">' + (isSeries ? "Every episode is on the download page." : "The files are on the download page.") + "</p>") +
-      '<div class="actions" style="margin-top:14px"><button class="btn primary" type="button" id="dlPage">' + icon.down + " Open the download page</button></div>";
-    // A quality button downloads that file at once (through the Cinedor download page, so the file keeps the Cinedor name).
-    box.querySelectorAll("[data-f]").forEach((b) => {
-      b.onclick = async () => {
-        const f = fl[Number(b.dataset.f)];
-        const win = window.open("about:blank", "_blank");
-        b.disabled = true;
-        toast("Starting download…");
-        try {
-          const u = await downloadFile(it, f);
-          if (win && !win.closed) win.location.href = u; else location.href = u;
-        } catch (err) {
-          if (win) win.close();
-          toast(err.message || "Try again in a moment");
-        } finally {
-          b.disabled = false;
-        }
-      };
-    });
-    document.getElementById("dlPage").onclick = async (e) => {
-      const b = e.currentTarget;
+    const openWith = async (b, make) => {
       // The window is opened at once (phones block windows opened later) and gets the address when it is ready.
       const win = window.open("about:blank", "_blank");
       b.disabled = true;
       try {
-        const u = await downloadPage(it);
+        const u = await make();
         if (win && !win.closed) win.location.href = u; else location.href = u;
       } catch (err) {
         if (win) win.close();
@@ -797,8 +775,29 @@ async function titlePage(src, path) {
         b.disabled = false;
       }
     };
+    drawFiles = () => {
+      let se = 0, ep = 0, list = api.files || [];
+      if (isSeries && (api.episodes || []).some((e) => (e.files || []).length)) {
+        se = state.se || 1;
+        ep = state.ep || ((api.episodes || []).filter((e) => e.season === se).sort((a, b) => a.episode - b.episode)[0] || {}).episode || 0;
+        const e = (api.episodes || []).find((x) => x.season === se && x.episode === ep);
+        list = (e && e.files) || [];
+      }
+      // Files with a size first (biggest quality first), then the rest.
+      const fl = list.slice().sort((a, b) => (b.size ? 1 : 0) - (a.size ? 1 : 0) || qNum(b.quality) - qNum(a.quality));
+      const head = ep ? '<p class="note" style="margin:0 0 10px">Episode ' + String(ep).padStart(2, "0") + (se > 1 ? " · Season " + se : "") + "</p>" : "";
+      box.innerHTML = fl.length
+        ? head + '<div class="files">' + fl.slice(0, 10).map((f, n) => '<button class="file" type="button" data-f="' + n + '" style="width:100%;text-align:left;cursor:pointer;font:inherit;color:inherit"><div><b>' + esc(f.quality) + "</b><br><span>" + esc(sub(f) || "MP4") + '</span></div><span style="margin-left:auto;color:var(--red,#e50914)">' + icon.down + "</span></button>").join("") + "</div>" +
+          '<p class="note" style="margin-top:12px"><a href="#" id="dlPage" style="color:inherit;text-decoration:underline">' + (isSeries ? "All episodes and files" : "All files") + "</a></p>"
+        : '<p class="note">' + (isSeries ? "Every episode is on the download page." : "The files are on the download page.") + "</p>" +
+          '<div class="actions" style="margin-top:14px"><button class="btn primary" type="button" id="dlPage">' + icon.down + " Open the download page</button></div>";
+      box.querySelectorAll("[data-f]").forEach((b) => {
+        b.onclick = () => { toast("Starting download…"); openWith(b, () => downloadFile(it, fl[Number(b.dataset.f)], se, ep)); };
+      });
+      document.getElementById("dlPage").onclick = (e) => { e.preventDefault(); openWith(e.currentTarget, () => downloadPage(it)); };
+    };
+    drawFiles();
   }
-
   const epList = (se) => eps.filter((e) => (e.season || 1) === se).sort((a, b) => a.episode - b.episode);
   const seen = store.get("cd_seen:" + itemKey(it), []);
   function drawEps() {
@@ -810,6 +809,7 @@ async function titlePage(src, path) {
       '" type="button" data-ep="' + e.episode + '" title="' + esc(e.title || "") + '">' + String(e.episode).padStart(2, "0") + "</button>").join("");
     if (sBox) sBox.querySelectorAll("[data-se]").forEach((b) => (b.onclick = () => { state.se = Number(b.dataset.se); state.ep = 0; drawEps(); }));
     eBox.querySelectorAll("[data-ep]").forEach((b) => (b.onclick = () => { state.ep = Number(b.dataset.ep); drawEps(); start(); }));
+    drawFiles();
   }
   if (isSeries && pd) drawEps();
 

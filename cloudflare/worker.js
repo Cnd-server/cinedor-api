@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.2.1";
+const VERSION = "3.2.2";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -955,10 +955,14 @@ async function renderBrandedDownloadPage(linkId, url, request) {
     const norm = (x) => String(x || "").trim().toLowerCase();
     const wq = norm(url.searchParams.get("q")), wsz = norm(url.searchParams.get("sz")), wsrc = norm(url.searchParams.get("srv"));
     const n = parseInt(url.searchParams.get("pick") || "-1", 10);
+    // An episode's file: ?se=&ep= picks from that episode's downloads.
+    const pse = parseInt(url.searchParams.get("se") || "0", 10) || 0, pep = parseInt(url.searchParams.get("ep") || "0", 10) || 0;
+    const epRow = pse > 0 && pep > 0 ? eps.find((e) => Number(e.season || 1) === pse && Number(e.episode) === pep) : null;
+    const pool = epRow ? (epRow.downloads || []) : (pse > 0 && pep > 0 ? [] : dls);
     const same = (d) => d && norm(d.quality) === wq && (!wsz || norm(d.size) === wsz) && (!wsrc || norm(d.src) === wsrc);
-    const d = same(dls[n]) ? dls[n] : (dls.find(same) || dls.find((x) => x && norm(x.quality) === wq && (!wsz || norm(x.size) === wsz)) || dls.find((x) => x && norm(x.quality) === wq));
+    const d = same(pool[n]) ? pool[n] : (pool.find(same) || pool.find((x) => x && norm(x.quality) === wq && (!wsz || norm(x.size) === wsz)) || pool.find((x) => x && norm(x.quality) === wq));
     if (d && d.url && sealedT.get(d.url)) {
-      const go = url.origin + "/links/go?id=" + enc(linkId) + "&token=" + enc(token) + "&src=" + enc(d.src) + "&tt=" + sealedT.get(d.url) + "&q=" + enc(d.quality || "") + "&fmt=" + enc(d.format || "");
+      const go = url.origin + "/links/go?id=" + enc(linkId) + "&token=" + enc(token) + "&src=" + enc(d.src) + "&tt=" + sealedT.get(d.url) + "&q=" + enc(d.quality || "") + "&fmt=" + enc(d.format || "") + (epRow ? "&se=" + pse + "&ep=" + pep : "");
       return new Response(null, { status: 302, headers: { Location: go, "Cache-Control": "no-store" } });
     }
   }
