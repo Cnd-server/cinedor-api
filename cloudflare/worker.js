@@ -18,7 +18,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "2.6.0";
+const VERSION = "2.6.1";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -749,7 +749,7 @@ async function mbGetSession(force = false) {
       },
       signal: ctl.signal,
     });
-    if (!res.ok) return null;
+    if (!res.ok) { note(MB_API_BASE, "HTTP " + res.status + (res.status === 403 ? " (MovieBox blocks this server)" : "")); return null; }
     let tok = "";
     try { tok = String((JSON.parse(res.headers.get("x-user") || "{}") || {}).token || "").trim(); } catch {}
     if (!tok) {
@@ -757,10 +757,10 @@ async function mbGetSession(force = false) {
       if (m) tok = m[1];
     }
     if (res.body && res.body.cancel) await res.body.cancel().catch(() => {});
-    if (!tok) return null;
+    if (!tok) { note(MB_API_BASE, "No login token from MovieBox"); return null; }
     mbSession = { token: tok, cookie: "token=" + tok, at: Date.now() };
     return mbSession;
-  } catch { return null; } finally { clearTimeout(t); }
+  } catch (e) { note(MB_API_BASE, e && e.name === "AbortError" ? "Timed out" : "Could not connect"); return null; } finally { clearTimeout(t); }
 }
 async function mbFetch(apiPath, opts = {}) {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -793,12 +793,13 @@ async function mbFetch(apiPath, opts = {}) {
         if (res.body && res.body.cancel) await res.body.cancel().catch(() => {});
         continue;
       }
-      if (!res.ok) return null;
+      if (!res.ok) { note(MB_API_BASE, "HTTP " + res.status); return null; }
       const j = await res.json();
       if (j && (j.code === 401 || /invalid token/i.test(String(j.message || ""))) && attempt === 0) continue;
-      if (!j || j.code !== 0) return null;
+      if (!j || j.code !== 0) { note(MB_API_BASE, "MovieBox said: " + String((j && (j.message || j.code)) || "bad answer").slice(0, 80)); return null; }
+      note(MB_API_BASE, "");
       return j.data || null;
-    } catch {} finally { clearTimeout(t); }
+    } catch (e) { note(MB_API_BASE, e && e.name === "AbortError" ? "Timed out" : "Could not connect"); } finally { clearTimeout(t); }
   }
   return null;
 }
@@ -1755,7 +1756,7 @@ function adminPage(html, status = 200) {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
