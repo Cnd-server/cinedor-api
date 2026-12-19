@@ -159,15 +159,24 @@ async function serve(request, url, route, ctx) {
     const fresh = url.searchParams.get("fresh") === "1";
     let body = null;
     if (ttl && !fresh) {
-      const hit = await caches.default.match(cacheKey);
+      let hit = await caches.default.match(cacheKey);
+      let hitText = null;
+      if (hit) {
+        try { hitText = await hit.clone().text(); } catch { hitText = null; }
+        // Drop edge-cached answers whose signed S1 video links have already expired
+        if (hitText == null || hasStaleSignedUrl(hitText)) {
+          ctx.waitUntil(caches.default.delete(cacheKey).catch(() => {}));
+          hit = null;
+        }
+      }
       if (hit) {
         if (!isLockRoute) {
-          const r = new Response(hit.body, hit);
+          const r = new Response(hitText, hit);
           for (const [k, v] of Object.entries(cors)) r.headers.set(k, v);
           r.headers.set("Cache-Control", `public, max-age=120, s-maxage=${ttl}, stale-while-revalidate=1800`);
           return out(r, who);
         }
-        try { body = await hit.json(); } catch { body = null; }
+        try { body = JSON.parse(hitText); } catch { body = null; }
       }
     }
     if (!body) {
@@ -574,14 +583,29 @@ async function renderBrandedDownloadPage(linkId, url) {
   const sts = (media && media.streamOptions) || [];
   const eps = (media && media.episodes) || [];
   const pubSrv = (s) => PUBLIC_SERVER_NAMES[s] || ("Cinedor " + String(s || "").toUpperCase());
+  // MP4/HLS links need Referer headers upstream, so they must play through the signed /stream proxy inside /watch.
+  const stHref = new Map();
+  const playTitle = String(item.name || item.title || verified.link.title || "");
+  const addHref = async (s, se, ep) => {
+    if (!s || !s.url || stHref.has(s)) return;
+    if (s.type !== "mp4" && s.type !== "hls") { stHref.set(s, s.url); return; }
+    const signed = await buildSignedWorkerStreamUrl(url.origin, String(s.url), String(s.src || ""), false);
+    const epTag = se > 0 && ep > 0 ? " S" + String(se).padStart(2, "0") + "E" + String(ep).padStart(2, "0") : "";
+    stHref.set(s, url.origin + "/watch?url=" + enc(signed) + "&type=" + s.type + "&src=" + enc(s.src || "") + "&title=" + enc(playTitle + epTag));
+  };
+  await Promise.all([
+    ...sts.map((s) => addHref(s, 0, 0)),
+    ...eps.flatMap((ep) => (ep.streams || []).map((s) => addHref(s, ep.season, ep.episode))),
+  ]);
+  const hrefOf = (s) => stHref.get(s) || s.url;
   const dlHtml = dls.length
     ? dls.map((d) => `<a class="opt" href="/links/go?id=${enc(linkId)}&token=${enc(token)}&src=${enc(d.src)}&target=${enc(d.url)}&q=${enc(d.quality || "")}&fmt=${enc(d.format || "")}"><div class="info"><b>${escHtml(d.quality)} · ${escHtml(d.format)}${d.language ? " · " + escHtml(d.language) : ""}</b><small>${escHtml(pubSrv(d.src))}${d.size ? " · " + escHtml(d.size) : ""}</small></div><span class="act">${lang === "bn" ? "ডাউনলোড" : "Download"}</span></a>`).join("")
     : `<p class="mute">${lang === "bn" ? "এই টাইটেলের জন্য অনুমোদিত ডাউনলোড ফাইল পাওয়া যায়নি।" : "No verified direct download file available for this title."}</p>`;
   const stHtml = sts.length
-    ? sts.map((s) => `<a class="opt sec" href="${escHtml(s.url)}" target="_blank" rel="noopener noreferrer"><div class="info"><b>${escHtml(s.quality)} · ${escHtml(s.type.toUpperCase())}${s.language ? " · " + escHtml(s.language) : ""}</b><small>${escHtml(pubSrv(s.src))}</small></div><span class="act">${lang === "bn" ? "স্ট্রিম" : "Watch"}</span></a>`).join("")
+    ? sts.map((s) => `<a class="opt sec" href="${escHtml(hrefOf(s))}" target="_blank" rel="noopener noreferrer"><div class="info"><b>${escHtml(s.quality)} · ${escHtml(s.type.toUpperCase())}${s.language ? " · " + escHtml(s.language) : ""}</b><small>${escHtml(pubSrv(s.src))}</small></div><span class="act">${lang === "bn" ? "স্ট্রিম" : "Watch"}</span></a>`).join("")
     : "";
   const epHtml = eps.length
-    ? `<div class="card" style="margin-top:18px"><h2>${lang === "bn" ? "এপিসোড তালিকা" : "Episodes"} (${eps.length})</h2>${eps.map((ep) => `<div style="padding:12px 0;border-top:1px solid #26262c"><div style="font-weight:700;margin-bottom:8px">S${String(ep.season).padStart(2, "0")}E${String(ep.episode).padStart(2, "0")} — ${escHtml(ep.title || ("Episode " + ep.episode))}</div><div style="display:flex;flex-wrap:wrap;gap:8px">${(ep.downloads || []).map((d) => `<a class="act" style="text-decoration:none;min-height:36px;padding:0 12px;font-size:12px" href="/links/go?id=${enc(linkId)}&token=${enc(token)}&src=${enc(d.src)}&target=${enc(d.url)}&q=${enc(d.quality || "")}&fmt=${enc(d.format || "")}&se=${ep.season}&ep=${ep.episode}">${escHtml(d.src.toUpperCase())} · ${escHtml(d.quality)} ${escHtml(d.format)}${d.language ? " · " + escHtml(d.language) : ""}${d.size ? " (" + escHtml(d.size) + ")" : ""}</a>`).join("")}${(ep.streams || []).map((s) => `<a class="act" style="text-decoration:none;min-height:36px;padding:0 12px;font-size:12px;background:#26262c" href="${escHtml(s.url)}" target="_blank" rel="noopener noreferrer">${escHtml(s.src.toUpperCase())} · ${escHtml(s.quality)} ${escHtml(s.type.toUpperCase())}${s.language ? " · " + escHtml(s.language) : ""}</a>`).join("")}</div></div>`).join("")}</div>`
+    ? `<div class="card" style="margin-top:18px"><h2>${lang === "bn" ? "এপিসোড তালিকা" : "Episodes"} (${eps.length})</h2>${eps.map((ep) => `<div style="padding:12px 0;border-top:1px solid #26262c"><div style="font-weight:700;margin-bottom:8px">S${String(ep.season).padStart(2, "0")}E${String(ep.episode).padStart(2, "0")} — ${escHtml(ep.title || ("Episode " + ep.episode))}</div><div style="display:flex;flex-wrap:wrap;gap:8px">${(ep.downloads || []).map((d) => `<a class="act" style="text-decoration:none;min-height:36px;padding:0 12px;font-size:12px" href="/links/go?id=${enc(linkId)}&token=${enc(token)}&src=${enc(d.src)}&target=${enc(d.url)}&q=${enc(d.quality || "")}&fmt=${enc(d.format || "")}&se=${ep.season}&ep=${ep.episode}">${escHtml(d.src.toUpperCase())} · ${escHtml(d.quality)} ${escHtml(d.format)}${d.language ? " · " + escHtml(d.language) : ""}${d.size ? " (" + escHtml(d.size) + ")" : ""}</a>`).join("")}${(ep.streams || []).map((s) => `<a class="act" style="text-decoration:none;min-height:36px;padding:0 12px;font-size:12px;background:#26262c" href="${escHtml(hrefOf(s))}" target="_blank" rel="noopener noreferrer">${escHtml(s.src.toUpperCase())} · ${escHtml(s.quality)} ${escHtml(s.type.toUpperCase())}${s.language ? " · " + escHtml(s.language) : ""}</a>`).join("")}</div></div>`).join("")}</div>`
     : "";
 
   return new Response(
@@ -632,9 +656,28 @@ async function getText(url, ms = 12000) {
 }
 
 const mem = new Map();
+// MovieBox (S1) CDN URLs carry a signed ?t=<unix seconds> timestamp and expire.
+// Cached data still holding such a URL older than this is never served again.
+const SIGNED_URL_MAX_AGE_SEC = 20 * 60;
+const SIGNED_HOST_RE = /hakunaymatata\.com|aoneroom\.com/i;
+function hasStaleSignedUrl(value, maxAgeSec = SIGNED_URL_MAX_AGE_SEC) {
+  if (value == null) return false;
+  let text = "";
+  try { text = typeof value === "string" ? value : JSON.stringify(value); } catch { return false; }
+  if (!text || !SIGNED_HOST_RE.test(text)) return false;
+  const plain = text.replace(/%3A/gi, ":").replace(/%2F/gi, "/").replace(/%3F/gi, "?").replace(/%26/gi, "&").replace(/%3D/gi, "=");
+  const cutoff = Math.floor(Date.now() / 1000) - maxAgeSec;
+  for (const m of plain.matchAll(/https?:\/\/[^"'\s\\<>]+/gi)) {
+    if (!SIGNED_HOST_RE.test(m[0])) continue;
+    const t = m[0].match(/[?&]t=(\d{9,11})(?!\d)/);
+    if (t && Number(t[1]) < cutoff) return true;
+  }
+  return false;
+}
+
 async function cached(key, minutes, fn) {
   const hit = mem.get(key);
-  if (hit && Date.now() - hit.at < minutes * 60000) return hit.value;
+  if (hit && Date.now() - hit.at < minutes * 60000 && !hasStaleSignedUrl(hit.value)) return hit.value;
   const value = await fn().catch(() => null);
   if (value != null && (!Array.isArray(value) || value.length)) mem.set(key, { at: Date.now(), value });
   return value;
@@ -1796,8 +1839,33 @@ function refererForStream(rawUrl, src) {
   return "";
 }
 
+// Secret for signing /stream proxy links. Never a value written in this file: with no TOKEN_SECRET or
+// ADMIN_PASSWORD set, a random secret is created once and kept in D1 so every worker instance agrees on it.
+let streamSecretCache = "";
+function randomSecretHex() {
+  const b = new Uint8Array(32);
+  crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+async function streamSigningSecret() {
+  const configured = String(E.TOKEN_SECRET || E.ADMIN_PASSWORD || "").trim();
+  if (configured) return configured;
+  if (streamSecretCache) return streamSecretCache;
+  if (DB) {
+    try {
+      await DB.prepare("INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)").bind("_stream_secret", randomSecretHex()).run();
+      const row = await DB.prepare("SELECT v FROM settings WHERE k = ?").bind("_stream_secret").first();
+      if (row && row.v) streamSecretCache = String(row.v);
+    } catch {
+      // fall through to an instance-only secret
+    }
+  }
+  if (!streamSecretCache) streamSecretCache = randomSecretHex();
+  return streamSecretCache;
+}
+
 async function workerStreamHmac(rawUrl, src, expMs) {
-  const secret = String(E.TOKEN_SECRET || E.ADMIN_PASSWORD || "cinedor-worker-lock");
+  const secret = await streamSigningSecret();
   const encTxt = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", encTxt.encode("stream_player:" + secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sigBuf = await crypto.subtle.sign("HMAC", key, encTxt.encode(expMs + "." + String(src || "").toLowerCase() + "." + rawUrl));
@@ -2041,7 +2109,7 @@ select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;bo
   const direct = p.get('url');
   if(direct){
     titleEl.textContent = p.get('title') || '${brand}';
-    streams = [{ url: direct, src: p.get('src') || '', type: /\\.m3u8(\\?|$)/i.test(direct) ? 'hls' : 'mp4', quality: 'HD' }];
+    streams = [{ url: direct, src: p.get('src') || '', type: p.get('type') === 'hls' || p.get('type') === 'mp4' ? p.get('type') : (/\\.m3u8(\\?|$|%3F|&)/i.test(direct) ? 'hls' : 'mp4'), quality: 'HD' }];
     msg.style.display = 'none';
     loadStream(streams[0], proxyMode === 'always');
     return;

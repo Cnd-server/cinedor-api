@@ -189,12 +189,48 @@ export async function getText(
   }
 }
 
+// MovieBox (S1) CDN URLs are signed with a ?t=<unix seconds> timestamp and stop working after a while.
+// Anything cached that still carries such a URL older than this must not be served again.
+const SIGNED_URL_MAX_AGE_SEC = 20 * 60;
+const SIGNED_HOST_RE = /hakunaymatata\.com|aoneroom\.com/i;
+
+/** True when the value (any JSON-able payload or string) holds an expired signed MovieBox URL, also inside proxy URLs. */
+export function hasStaleSignedUrl(value: unknown, maxAgeSec = SIGNED_URL_MAX_AGE_SEC): boolean {
+  if (value == null) return false;
+  let text = '';
+  try {
+    text = typeof value === 'string' ? value : JSON.stringify(value);
+  } catch {
+    return false;
+  }
+  if (!text || !SIGNED_HOST_RE.test(text)) return false;
+  const plain = text
+    .replace(/%3A/gi, ':')
+    .replace(/%2F/gi, '/')
+    .replace(/%3F/gi, '?')
+    .replace(/%26/gi, '&')
+    .replace(/%3D/gi, '=');
+  const cutoff = Math.floor(Date.now() / 1000) - maxAgeSec;
+  for (const m of plain.matchAll(/https?:\/\/[^"'\s\\<>]+/gi)) {
+    const u = m[0];
+    if (!SIGNED_HOST_RE.test(u)) continue;
+    const t = u.match(/[?&]t=(\d{9,11})(?!\d)/);
+    if (t && Number(t[1]) < cutoff) return true;
+  }
+  return false;
+}
+
 const memCache = new Map<string, { at: number; value: unknown }>();
 const inflightCache = new Map<string, Promise<unknown>>();
 async function cached<T>(key: string, minutes: number, fn: () => Promise<T>): Promise<T> {
   const now = Date.now();
   const ttlMs = minutes * 60000;
-  const hit = memCache.get(key);
+  let hit = memCache.get(key);
+  // Never serve (or fall back to) a cached value whose signed S1 links have expired
+  if (hit && now - hit.at > 60000 && hasStaleSignedUrl(hit.value)) {
+    memCache.delete(key);
+    hit = undefined;
+  }
   if (hit) {
     const age = now - hit.at;
     if (age < ttlMs) return hit.value as T;

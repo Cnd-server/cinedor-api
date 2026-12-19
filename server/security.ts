@@ -2,14 +2,28 @@ import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import { db, getAllSettings } from './db.ts';
 
-const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+let storedSecret = '';
 
+/**
+ * Secret used to sign stream-proxy and session tokens.
+ * Never derived from data that can leak (such as the admin password hash): with no TOKEN_SECRET or
+ * ADMIN_PASSWORD set, a random secret is created once and kept in its own table, outside the
+ * settings that the admin API returns, so it survives restarts.
+ */
 export function getSigningSecret(): string {
   const configured = process.env.TOKEN_SECRET || process.env.ADMIN_PASSWORD;
   if (configured && configured.trim()) return configured.trim();
-  const row = db.prepare('SELECT password_hash FROM admin_auth WHERE id = ?').get('primary') as { password_hash: string } | undefined;
-  if (row) return `claimed:${row.password_hash.slice(0, 24)}`;
-  return EPHEMERAL_SECRET;
+  if (storedSecret) return storedSecret;
+  try {
+    db.exec('CREATE TABLE IF NOT EXISTS app_secrets (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+    db.prepare('INSERT OR IGNORE INTO app_secrets (k, v) VALUES (?, ?)').run('signing', crypto.randomBytes(32).toString('hex'));
+    const row = db.prepare('SELECT v FROM app_secrets WHERE k = ?').get('signing') as { v: string } | undefined;
+    if (row?.v) storedSecret = row.v;
+  } catch {
+    // fall back to a process-only secret below
+  }
+  if (!storedSecret) storedSecret = crypto.randomBytes(32).toString('hex');
+  return storedSecret;
 }
 
 export function hmacSign(payload: string, scope = 'link'): string {

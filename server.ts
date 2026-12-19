@@ -49,6 +49,7 @@ import {
   searchAllServers,
   twinsFor,
   rtPost,
+  hasStaleSignedUrl,
 } from './server/cinedorEngine.ts';
 import {
   extendGeneratedLink,
@@ -1009,35 +1010,9 @@ async function startServer() {
   const RESOLVE_FRESH_TTL = 5 * 60 * 1000;
   const RESOLVE_STALE_TTL = 25 * 60 * 1000;
 
-  // Detect signed MovieBox (S1) URLs whose ?t= timestamp is older than 20 minutes
-  const hasStaleS1Signature = (payload: any): boolean => {
-    const cutoffSec = Math.floor(Date.now() / 1000) - 20 * 60;
-    const lists = [
-      payload?.streamOptions,
-      payload?.streams,
-      payload?.episode?.streams,
-      payload?.downloadOptions,
-    ];
-    for (const list of lists) {
-      if (!Array.isArray(list)) continue;
-      for (const entry of list) {
-        const raw = String(entry?.url || '');
-        if (!raw || entry?.src !== 's1') continue;
-        let checkUrl = raw;
-        try {
-          if (raw.includes('/stream?')) {
-            const parsed = new URL(raw, 'http://localhost');
-            checkUrl = parsed.searchParams.get('url') || raw;
-          }
-        } catch {
-          // ignore
-        }
-        const m = checkUrl.match(/[?&]t=(\d{9,11})/);
-        if (m && Number(m[1]) < cutoffSec) return true;
-      }
-    }
-    return false;
-  };
+  // Detect signed MovieBox (S1) URLs whose ?t= timestamp is too old anywhere in a cached payload
+  // (top-level lists, every episode, and inside signed proxy URLs).
+  const hasStaleS1Signature = (payload: any): boolean => hasStaleSignedUrl(payload);
 
   const getCachedResolve = async (params: {
     src: ServerId;

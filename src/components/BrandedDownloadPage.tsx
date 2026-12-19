@@ -74,6 +74,8 @@ export function BrandedDownloadPage({ lang, linkId, token, onBack }: BrandedDown
   const [copied, setCopied] = useState(false);
   const [countdown, setCountdown] = useState('');
   const [activeStream, setActiveStream] = useState<StreamOption | null>(null);
+  // Streams handed to the player: null = top-level list, otherwise the clicked episode's own streams
+  const [playerStreams, setPlayerStreams] = useState<StreamOption[] | null>(null);
   const [playerConfig, setPlayerConfig] = useState<Partial<RemotePlayerConfig> | undefined>(undefined);
 
   useEffect(() => {
@@ -491,7 +493,10 @@ export function BrandedDownloadPage({ lang, linkId, token, onBack }: BrandedDown
               </a>
               <button
                 type="button"
-                onClick={() => setActiveStream(null)}
+                onClick={() => {
+                  setActiveStream(null);
+                  setPlayerStreams(null);
+                }}
                 className="min-h-[36px] px-3 rounded-lg bg-[#0F0F12] border border-[#26262C] text-xs text-[#A3A3AB] hover:text-[#F2F2F3] cursor-pointer"
               >
                 {lang === 'bn' ? 'প্লেয়ার বন্ধ করুন' : 'Close Player'}
@@ -501,8 +506,8 @@ export function BrandedDownloadPage({ lang, linkId, token, onBack }: BrandedDown
           <CinedorPlayer
             title={media.item.name || media.item.title}
             poster={media.item.poster || link.poster}
-            streams={filteredStreams}
-            downloads={filteredDownloads}
+            streams={playerStreams || filteredStreams}
+            downloads={playerStreams ? [] : filteredDownloads}
             initialStream={activeStream}
             playerConfig={playerConfig}
             lang={lang}
@@ -628,7 +633,10 @@ export function BrandedDownloadPage({ lang, linkId, token, onBack }: BrandedDown
                   </div>
                   <button
                     type="button"
-                    onClick={() => setActiveStream(st)}
+                    onClick={() => {
+                      setPlayerStreams(null);
+                      setActiveStream(st);
+                    }}
                     className="w-full sm:w-auto inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-[38px] px-4 rounded-xl bg-[#26262C] hover:bg-[#32323A] text-[#F2F2F3] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Play className="w-3.5 h-3.5" />
@@ -732,11 +740,14 @@ export function BrandedDownloadPage({ lang, linkId, token, onBack }: BrandedDown
                           </a>
                         ))}
                         {epStreams.map((st) =>
-                          st.type === 'mp4' ? (
+                          st.type === 'mp4' || st.type === 'hls' ? (
                             <button
                               key={st.id}
                               type="button"
-                              onClick={() => setActiveStream(st)}
+                              onClick={() => {
+                                setPlayerStreams(epStreams.filter((x) => x.type === 'mp4' || x.type === 'hls'));
+                                setActiveStream(st);
+                              }}
                               className="inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-[34px] px-3.5 rounded-xl bg-[#26262C] hover:bg-[#32323A] text-[#F2F2F3] text-xs font-medium cursor-pointer"
                             >
                               <Play className="w-3.5 h-3.5" />
