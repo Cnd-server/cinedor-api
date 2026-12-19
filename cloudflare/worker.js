@@ -18,7 +18,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "2.6.1";
+const VERSION = "2.6.2";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -726,6 +726,31 @@ const s4Search = (q) => off("s4") ? Promise.resolve([]) : cached("s4q" + q, 10, 
 const s4Detail = (path) => off("s4") ? Promise.resolve(null) : cached("s4d" + path, 20, () => getJson(E.S4_URL + "/detail?path=" + enc(path), 18000));
 
 let mbSession = null;
+// MovieBox answers 429 when asked too often. Share the login token between
+// worker copies (edge cache) and wait before asking again after a 429.
+let mbCoolUntil = 0;
+const MB_TOKEN_KEY = "https://cinedor.internal/mb-token";
+const MB_COOL_KEY = "https://cinedor.internal/mb-cool";
+async function mbCacheGet(key) {
+  try { const r = await caches.default.match(key); return r ? await r.text() : ""; } catch { return ""; }
+}
+async function mbCachePut(key, value, sec) {
+  try { await caches.default.put(key, new Response(String(value), { headers: { "Cache-Control": "max-age=" + Math.max(1, Math.round(sec)) } })); } catch {}
+}
+async function mbCooling() {
+  const v = Number(await mbCacheGet(MB_COOL_KEY)) || 0;
+  if (v > Date.now()) mbCoolUntil = v;
+  if (Date.now() >= mbCoolUntil) return false;
+  note(MB_API_BASE, "Waiting: MovieBox asked to slow down (HTTP 429), trying again in " + Math.max(1, Math.round((mbCoolUntil - Date.now()) / 60000)) + " min");
+  return true;
+}
+async function mbSlowDown(res) {
+  const ra = Number(res && res.headers && res.headers.get("retry-after")) || 0;
+  const sec = Math.min(900, Math.max(90, ra));
+  mbCoolUntil = Date.now() + sec * 1000;
+  await mbCachePut(MB_COOL_KEY, mbCoolUntil, sec);
+  note(MB_API_BASE, "HTTP 429: MovieBox asked to slow down, trying again in " + Math.round(sec / 60) + " min");
+}
 function formatByteSize(bytesVal) {
   const n = Number(bytesVal || 0);
   if (!Number.isFinite(n) || n <= 0) return "";
@@ -735,6 +760,11 @@ function formatByteSize(bytesVal) {
 }
 async function mbGetSession(force = false) {
   if (!force && mbSession && Date.now() - mbSession.at < 5 * 3600000) return mbSession;
+  if (!force) {
+    const shared = await mbCacheGet(MB_TOKEN_KEY);
+    if (shared) { mbSession = { token: shared, cookie: "token=" + shared, at: Date.now() }; return mbSession; }
+  }
+  if (await mbCooling()) return null;
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), 9000);
   try {
@@ -749,6 +779,7 @@ async function mbGetSession(force = false) {
       },
       signal: ctl.signal,
     });
+    if (res.status === 429) { await mbSlowDown(res); return null; }
     if (!res.ok) { note(MB_API_BASE, "HTTP " + res.status + (res.status === 403 ? " (MovieBox blocks this server)" : "")); return null; }
     let tok = "";
     try { tok = String((JSON.parse(res.headers.get("x-user") || "{}") || {}).token || "").trim(); } catch {}
@@ -759,11 +790,13 @@ async function mbGetSession(force = false) {
     if (res.body && res.body.cancel) await res.body.cancel().catch(() => {});
     if (!tok) { note(MB_API_BASE, "No login token from MovieBox"); return null; }
     mbSession = { token: tok, cookie: "token=" + tok, at: Date.now() };
+    await mbCachePut(MB_TOKEN_KEY, tok, 5 * 3600);
     return mbSession;
   } catch (e) { note(MB_API_BASE, e && e.name === "AbortError" ? "Timed out" : "Could not connect"); return null; } finally { clearTimeout(t); }
 }
 async function mbFetch(apiPath, opts = {}) {
   for (let attempt = 0; attempt < 2; attempt++) {
+    if (await mbCooling()) return null;
     const sess = await mbGetSession(attempt > 0);
     if (!sess) return null;
     const ctl = new AbortController();
@@ -793,6 +826,7 @@ async function mbFetch(apiPath, opts = {}) {
         if (res.body && res.body.cancel) await res.body.cancel().catch(() => {});
         continue;
       }
+      if (res.status === 429) { await mbSlowDown(res); return null; }
       if (!res.ok) { note(MB_API_BASE, "HTTP " + res.status); return null; }
       const j = await res.json();
       if (j && (j.code === 401 || /invalid token/i.test(String(j.message || ""))) && attempt === 0) continue;
