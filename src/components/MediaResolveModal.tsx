@@ -23,6 +23,7 @@ import type {
 } from '../types/cinedor';
 import { t } from '../i18n/translations';
 import { PosterFrame } from './PosterFrame';
+import { buildResolveUrl, fetchFastJson, peekCached, prefetchJson } from '../lib/fastApi';
 
 interface MediaResolveModalProps {
   lang: LangCode;
@@ -55,35 +56,46 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
   const [generating, setGenerating] = useState(false);
   const [generated, setGenerated] = useState<GeneratedLinkRecord | null>(null);
   const [copied, setCopied] = useState(false);
+  const [embedCopied, setEmbedCopied] = useState(false);
+
+  const applyResolved = (json: UniversalMediaPayload) => {
+    setData(json);
+    setSelectedSrc('all');
+    const firstSeason = json.seasons?.[0]?.season || json.episodes?.[0]?.season || 1;
+    const firstEp = json.episodes?.find((e: EpisodeGroup) => e.season === firstSeason)?.episode || json.episodes?.[0]?.episode || 1;
+    setSelectedSeason(firstSeason);
+    setSelectedEpisode(firstEp);
+  };
 
   const loadResolved = async (prefer?: ServerId) => {
-    setLoading(true);
     setError('');
     setExtraEpisodes({});
+    const resolveUrl = buildResolveUrl({ ...item, preferSrc: prefer });
+    const cached = peekCached<UniversalMediaPayload & { error?: string }>(resolveUrl, 10 * 60 * 1000);
+    if (cached?.ok) {
+      applyResolved(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
-      const qs = new URLSearchParams({
-        src: item.src,
-        id: item.id,
-        name: item.name || item.title,
-        year: item.year || '',
-        kind: item.kind || 'movie',
+      const json = await fetchFastJson<UniversalMediaPayload & { error?: string }>(resolveUrl, {
+        freshMs: 3 * 60 * 1000,
+        persist: false,
+        onUpdate: (fresh) => {
+          if (fresh?.ok) applyResolved(fresh);
+        },
       });
-      if (prefer) qs.set('preferSrc', prefer);
-      const res = await fetch(`/api/u/resolve?${qs.toString()}`);
-      const json = await res.json();
       if (!json.ok) {
-        setError(json.error || 'Could not resolve media details');
-        setData(null);
+        if (!cached) {
+          setError(json.error || 'Could not resolve media details');
+          setData(null);
+        }
       } else {
-        setData(json);
-        setSelectedSrc('all');
-        const firstSeason = json.seasons?.[0]?.season || json.episodes?.[0]?.season || 1;
-        const firstEp = json.episodes?.find((e: EpisodeGroup) => e.season === firstSeason)?.episode || json.episodes?.[0]?.episode || 1;
-        setSelectedSeason(firstSeason);
-        setSelectedEpisode(firstEp);
+        applyResolved(json);
       }
     } catch {
-      setError('Network error while resolving server metadata');
+      if (!cached) setError('Network error while resolving server metadata');
     } finally {
       setLoading(false);
     }
@@ -131,21 +143,36 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
     setSelectedSeason(se);
     setSelectedEpisode(ep);
     if (mergedEpisodesMap.has(key)) return;
-    setLoadingEpKey(key);
-    try {
+    const makeEpUrl = (sNum: number, eNum: number) => {
       const qs = new URLSearchParams({
         src: data.primarySrc || item.src,
         id: item.id,
-        se: String(se),
-        ep: String(ep),
+        se: String(sNum),
+        ep: String(eNum),
         name: data.item.name || data.item.title || item.name || item.title,
         year: data.item.year || item.year || '',
         kind: data.item.kind || item.kind || 'series',
       });
-      const res = await fetch(`/api/u/episode?${qs.toString()}`);
-      const json = await res.json();
+      return `/api/u/episode?${qs.toString()}`;
+    };
+    const epUrl = makeEpUrl(se, ep);
+    const cachedEp = peekCached<{ ok?: boolean; episode?: EpisodeGroup }>(epUrl, 10 * 60 * 1000);
+    if (cachedEp?.ok && cachedEp.episode) {
+      setExtraEpisodes((prev) => ({ ...prev, [key]: cachedEp.episode! }));
+    } else {
+      setLoadingEpKey(key);
+    }
+    try {
+      const json = await fetchFastJson<{ ok?: boolean; episode?: EpisodeGroup }>(epUrl, {
+        freshMs: 3 * 60 * 1000,
+        persist: false,
+      });
       if (json.ok && json.episode) {
-        setExtraEpisodes((prev) => ({ ...prev, [key]: json.episode }));
+        setExtraEpisodes((prev) => ({ ...prev, [key]: json.episode! }));
+      }
+      // Prefetch next episode silently so binge-switching is instant
+      if (ep < (activeSeasonInfo?.episodeCount || 0)) {
+        prefetchJson(makeEpUrl(se, ep + 1), 3 * 60 * 1000, false);
       }
     } catch {
       // non-blocking
@@ -493,6 +520,62 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
                 )}
               </div>
 
+              {/* My Video Player & Iframe Embed Box */}
+              {(() => {
+                const embedParams = new URLSearchParams({
+                  src: data.resolvedSrc || item.src,
+                  id: data.item.id || item.id,
+                  name: data.item.name || data.item.title || item.title,
+                  year: data.item.year || item.year || '',
+                  kind: data.item.kind || item.kind || 'movie',
+                });
+                const watchPath = `/watch?${embedParams.toString()}`;
+                const watchFullUrl = `${window.location.origin}${watchPath}`;
+                const iframeSnippet = `<iframe src="${watchFullUrl}" width="100%" height="480" frameborder="0" allowfullscreen allow="autoplay; fullscreen; picture-in-picture"></iframe>`;
+                return (
+                  <div className="p-4 sm:p-5 rounded-2xl bg-[#0F0F12] border border-[#26262C] space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-sm font-semibold text-[#F2F2F3]">
+                        <Play className="w-4 h-4 text-[#E50914]" />
+                        <span>{t(lang, 'embedPlayer')}</span>
+                      </div>
+                      <a
+                        href={watchPath}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-4 rounded-xl bg-[#E50914] hover:bg-[#C80812] text-xs font-semibold text-white whitespace-nowrap"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-white" />
+                        {t(lang, 'playInMyPlayer')}
+                      </a>
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        readOnly
+                        value={iframeSnippet}
+                        className="flex-1 min-h-[40px] bg-[#17171B] border border-[#26262C] rounded-xl px-3 text-xs font-mono text-[#C8C8D0] outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(iframeSnippet);
+                            setEmbedCopied(true);
+                            setTimeout(() => setEmbedCopied(false), 1800);
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 rounded-xl bg-[#26262C] hover:bg-[#32323A] text-xs font-semibold text-[#F2F2F3] cursor-pointer shrink-0"
+                      >
+                        {embedCopied ? <Check className="w-3.5 h-3.5 text-[#2FBF71]" /> : <Copy className="w-3.5 h-3.5" />}
+                        {embedCopied ? t(lang, 'copied') : lang === 'bn' ? 'এমবেড কপি' : 'Copy Embed'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Seasons & Episodes Quality Inspector */}
               {isSeriesView && (
                 <div className="p-4 sm:p-5 rounded-2xl bg-[#0F0F12] border border-[#26262C] space-y-4">
@@ -584,10 +667,12 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
                           </p>
                         ) : (
                           <div className="space-y-2">
-                            {currentEpDownloads.map((dl) => (
+                            {currentEpDownloads.map((dl, idx) => (
                               <div
                                 key={dl.id}
-                                className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#17171B] border border-[#26262C] text-xs"
+                                className={`flex items-center justify-between gap-3 p-3 rounded-xl bg-[#17171B] border text-xs ${
+                                  idx === 0 ? 'border-[#2FBF71]/40' : 'border-[#26262C]'
+                                }`}
                               >
                                 <div className="min-w-0">
                                   <div className="font-semibold text-[#F2F2F3] truncate">
@@ -599,8 +684,8 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
                                     {dl.src.toUpperCase()} · {dl.serverName} · {dl.verified ? t(lang, 'verified') : dl.verifyNote}
                                   </div>
                                 </div>
-                                <span className="font-mono text-[11px] text-[#2FBF71] shrink-0">
-                                  {dl.verified ? 'OK' : 'LINK'}
+                                <span className={`font-mono text-[11px] shrink-0 ${idx === 0 ? 'text-[#2FBF71] font-semibold' : 'text-[#2FBF71]'}`}>
+                                  {idx === 0 ? (lang === 'bn' ? 'সেরা' : 'BEST') : dl.verified ? 'OK' : 'LINK'}
                                 </span>
                               </div>
                             ))}
@@ -621,10 +706,12 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
                           </p>
                         ) : (
                           <div className="space-y-2">
-                            {currentEpStreams.map((st) => (
+                            {currentEpStreams.map((st, idx) => (
                               <div
                                 key={st.id}
-                                className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#17171B] border border-[#26262C] text-xs"
+                                className={`flex items-center justify-between gap-3 p-3 rounded-xl bg-[#17171B] border text-xs ${
+                                  idx === 0 ? 'border-[#2FBF71]/40' : 'border-[#26262C]'
+                                }`}
                               >
                                 <div className="min-w-0">
                                   <div className="font-semibold text-[#F2F2F3] truncate">
@@ -635,8 +722,8 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
                                     {st.src.toUpperCase()} · {st.serverName}
                                   </div>
                                 </div>
-                                <span className="text-[11px] text-[#A3A3AB] shrink-0">
-                                  {st.type === 'mp4' ? 'MP4' : 'STREAM'}
+                                <span className={`text-[11px] shrink-0 ${idx === 0 ? 'text-[#2FBF71] font-semibold' : 'text-[#A3A3AB]'}`}>
+                                  {idx === 0 ? (lang === 'bn' ? 'সেরা' : 'BEST') : st.type === 'mp4' ? 'MP4' : 'STREAM'}
                                 </span>
                               </div>
                             ))}
@@ -664,10 +751,12 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
                       </p>
                     ) : (
                       <div className="space-y-2">
-                        {activeDownloads.slice(0, 14).map((dl) => (
+                        {activeDownloads.map((dl, idx) => (
                           <div
                             key={dl.id}
-                            className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0F0F12] border border-[#26262C] text-xs"
+                            className={`flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0F0F12] border text-xs ${
+                              idx === 0 ? 'border-[#2FBF71]/40' : 'border-[#26262C]'
+                            }`}
                           >
                             <div className="min-w-0">
                               <div className="font-semibold text-[#F2F2F3] truncate">
@@ -679,8 +768,8 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
                                 {dl.src.toUpperCase()} · {dl.serverName} · {dl.verified ? t(lang, 'verified') : dl.verifyNote}
                               </div>
                             </div>
-                            <span className="font-mono text-[11px] text-[#2FBF71] shrink-0">
-                              {dl.verified ? 'OK' : 'LINK'}
+                            <span className={`font-mono text-[11px] shrink-0 ${idx === 0 ? 'text-[#2FBF71] font-semibold' : 'text-[#2FBF71]'}`}>
+                              {idx === 0 ? (lang === 'bn' ? 'সেরা' : 'BEST') : dl.verified ? 'OK' : 'LINK'}
                             </span>
                           </div>
                         ))}
@@ -705,10 +794,12 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
                             <div className="text-[#A3A3AB] mt-0.5">{t(lang, 'appOnlyNotice')}</div>
                           </div>
                         )}
-                        {activeStreams.slice(0, 14).map((st) => (
+                        {activeStreams.map((st, idx) => (
                           <div
                             key={st.id}
-                            className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0F0F12] border border-[#26262C] text-xs"
+                            className={`flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0F0F12] border text-xs ${
+                              idx === 0 ? 'border-[#2FBF71]/40' : 'border-[#26262C]'
+                            }`}
                           >
                             <div className="min-w-0">
                               <div className="font-semibold text-[#F2F2F3] truncate">
@@ -719,7 +810,9 @@ export function MediaResolveModal({ lang, item, onClose, onOpenDownloadPage }: M
                                 {st.src.toUpperCase()} · {st.serverName}
                               </div>
                             </div>
-                            <span className="text-[11px] text-[#A3A3AB] shrink-0">STREAM ONLY</span>
+                            <span className={`text-[11px] shrink-0 ${idx === 0 ? 'text-[#2FBF71] font-semibold' : 'text-[#A3A3AB]'}`}>
+                              {idx === 0 ? (lang === 'bn' ? 'সেরা' : 'BEST') : st.type === 'mp4' ? 'MP4' : 'STREAM'}
+                            </span>
                           </div>
                         ))}
                       </div>

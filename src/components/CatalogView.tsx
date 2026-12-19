@@ -3,6 +3,7 @@ import { Search, Link2, Film, ArrowRight } from 'lucide-react';
 import type { LangCode, MediaItem, ServerId } from '../types/cinedor';
 import { t } from '../i18n/translations';
 import { PosterFrame } from './PosterFrame';
+import { buildCatalogUrl, fetchFastJson, peekCached, prefetchJson, prefetchResolve } from '../lib/fastApi';
 
 interface CatalogViewProps {
   lang: LangCode;
@@ -34,11 +35,15 @@ const SERVER_FILTERS: Array<{ id: 'all' | 's1' | 's2' | 's3' | 's4' | 's5' | 's6
 ];
 
 export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
+  const initialHomeUrl = buildCatalogUrl('new', 'all');
+  const initialHome = peekCached<any>(initialHomeUrl);
+  const initialItems: MediaItem[] = initialHome?.sections?.[0]?.items || [];
+
   const [cat, setCat] = useState('new');
   const [serverFilter, setServerFilter] = useState<'all' | 's1' | 's2' | 's3' | 's4' | 's5' | 's6' | 'rt'>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [items, setItems] = useState<MediaItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [items, setItems] = useState<MediaItem[]>(initialItems);
+  const [loading, setLoading] = useState(initialItems.length === 0);
   const [activeSearch, setActiveSearch] = useState('');
 
   // Manual Direct Source Resolver state
@@ -46,25 +51,29 @@ export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
   const [manualId, setManualId] = useState('');
   const [manualTitle, setManualTitle] = useState('');
 
+  const extractCatalogItems = (targetCat: string, json: any): MediaItem[] =>
+    targetCat === 'new' ? json?.sections?.[0]?.items || [] : json?.items || [];
+
   const loadCategory = async (targetCat: string, targetSrc: 'all' | 's1' | 's2' | 's3' | 's4' | 's5' | 's6' | 'rt') => {
-    setLoading(true);
     setActiveSearch('');
+    const url = buildCatalogUrl(targetCat, targetSrc);
+    const cached = peekCached<any>(url);
+    if (cached) {
+      setItems(extractCatalogItems(targetCat, cached));
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
-      const srcParam = targetSrc !== 'all' ? `src=${encodeURIComponent(targetSrc)}` : '';
-      const url =
-        targetCat === 'new'
-          ? `/api/u/home${srcParam ? `?${srcParam}` : ''}`
-          : `/api/u/list?cat=${encodeURIComponent(targetCat)}&page=1${srcParam ? `&${srcParam}` : ''}`;
-      const res = await fetch(url);
-      const json = await res.json();
-      if (targetCat === 'new') {
-        const firstSection = (json.sections || [])[0];
-        setItems(firstSection?.items || []);
-      } else {
-        setItems(json.items || []);
-      }
+      const json = await fetchFastJson<any>(url, {
+        freshMs: 2 * 60 * 1000,
+        onUpdate: (fresh) => {
+          setItems(extractCatalogItems(targetCat, fresh));
+        },
+      });
+      setItems(extractCatalogItems(targetCat, json));
     } catch {
-      setItems([]);
+      if (!cached) setItems([]);
     } finally {
       setLoading(false);
     }
@@ -77,15 +86,24 @@ export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
       loadCategory(cat, serverFilter);
       return;
     }
-    setLoading(true);
     setActiveSearch(q);
+    const srcParam = serverFilter !== 'all' ? `&src=${encodeURIComponent(serverFilter)}` : '';
+    const url = `/api/u/search?q=${encodeURIComponent(q)}${srcParam}`;
+    const cached = peekCached<any>(url);
+    if (cached) {
+      setItems(cached.items || []);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
-      const srcParam = serverFilter !== 'all' ? `&src=${encodeURIComponent(serverFilter)}` : '';
-      const res = await fetch(`/api/u/search?q=${encodeURIComponent(q)}${srcParam}`);
-      const json = await res.json();
+      const json = await fetchFastJson<any>(url, {
+        freshMs: 90 * 1000,
+        onUpdate: (fresh) => setItems(fresh.items || []),
+      });
       setItems(json.items || []);
     } catch {
-      setItems([]);
+      if (!cached) setItems([]);
     } finally {
       setLoading(false);
     }
@@ -94,14 +112,23 @@ export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
   useEffect(() => {
     if (activeSearch) {
       const runFilteredSearch = async () => {
-        setLoading(true);
+        const srcParam = serverFilter !== 'all' ? `&src=${encodeURIComponent(serverFilter)}` : '';
+        const url = `/api/u/search?q=${encodeURIComponent(activeSearch)}${srcParam}`;
+        const cached = peekCached<any>(url);
+        if (cached) {
+          setItems(cached.items || []);
+          setLoading(false);
+        } else {
+          setLoading(true);
+        }
         try {
-          const srcParam = serverFilter !== 'all' ? `&src=${encodeURIComponent(serverFilter)}` : '';
-          const res = await fetch(`/api/u/search?q=${encodeURIComponent(activeSearch)}${srcParam}`);
-          const json = await res.json();
+          const json = await fetchFastJson<any>(url, {
+            freshMs: 90 * 1000,
+            onUpdate: (fresh) => setItems(fresh.items || []),
+          });
           setItems(json.items || []);
         } catch {
-          setItems([]);
+          if (!cached) setItems([]);
         } finally {
           setLoading(false);
         }
@@ -111,6 +138,16 @@ export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
       loadCategory(cat, serverFilter);
     }
   }, [cat, serverFilter]);
+
+  // Silently prefetch top categories once catalog is rendered
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      prefetchJson(buildCatalogUrl('movies', 'all'));
+      prefetchJson(buildCatalogUrl('series', 'all'));
+      prefetchJson(buildCatalogUrl('anime', 'all'));
+    }, 600);
+    return () => clearTimeout(timer);
+  }, []);
 
   const handleManualResolve = (e: React.FormEvent) => {
     e.preventDefault();
@@ -232,6 +269,8 @@ export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
             <button
               key={c.id}
               type="button"
+              onMouseEnter={() => prefetchJson(buildCatalogUrl(c.id, serverFilter))}
+              onTouchStart={() => prefetchJson(buildCatalogUrl(c.id, serverFilter))}
               onClick={() => {
                 setSearchQuery('');
                 setActiveSearch('');
@@ -253,6 +292,8 @@ export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
             <button
               key={sf.id}
               type="button"
+              onMouseEnter={() => !activeSearch && prefetchJson(buildCatalogUrl(cat, sf.id))}
+              onTouchStart={() => !activeSearch && prefetchJson(buildCatalogUrl(cat, sf.id))}
               onClick={() => setServerFilter(sf.id)}
               className={`min-h-[38px] sm:min-h-[32px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
                 serverFilter === sf.id
@@ -283,6 +324,7 @@ export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
             <PosterFrame
               src={spotlight.poster}
               alt={spotlight.name || spotlight.title}
+              priority
               className="w-24 sm:w-32 aspect-[2/3] rounded-xl shrink-0 shadow-2xl ring-1 ring-white/10"
             />
             <div className="min-w-0 flex-1 space-y-2.5">
@@ -298,6 +340,8 @@ export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
               <div className="pt-1">
                 <button
                   type="button"
+                  onMouseEnter={() => prefetchResolve(spotlight)}
+                  onTouchStart={() => prefetchResolve(spotlight)}
                   onClick={() => onSelectItem(spotlight)}
                   className="inline-flex items-center justify-center gap-2 min-h-[44px] px-4 sm:px-5 rounded-xl bg-[#E50914] hover:bg-[#C80812] text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer"
                 >
@@ -345,10 +389,12 @@ export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
         </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3 sm:gap-4">
-          {items.map((item) => (
+          {items.map((item, idx) => (
             <button
               key={`${item.src}:${item.id}`}
               type="button"
+              onMouseEnter={() => prefetchResolve(item)}
+              onTouchStart={() => prefetchResolve(item)}
               onClick={() => onSelectItem(item)}
               className="group text-left bg-[#17171B] border border-[#26262C] hover:border-[#E50914] hover:-translate-y-0.5 rounded-xl overflow-hidden transition-all duration-200 cursor-pointer flex flex-col"
             >
@@ -356,6 +402,7 @@ export function CatalogView({ lang, mode, onSelectItem }: CatalogViewProps) {
                 <PosterFrame
                   src={item.poster}
                   alt={item.name || item.title}
+                  priority={idx < 6}
                   className="w-full h-full border-0 group-hover:scale-[1.03] transition-transform duration-300"
                 />
                 <div className="absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-[#0B0B0D]/90 via-[#0B0B0D]/40 to-transparent pointer-events-none" />

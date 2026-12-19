@@ -11,13 +11,15 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import type { LangCode, ServerId } from '../types/cinedor';
+import { SetupGuideSection } from './SetupGuideSection';
+import { PlayerTesterCard } from './PlayerTesterCard';
 
 interface ApiGuideViewProps {
   lang: LangCode;
   onOpenDownloadPage: (linkId: string, token: string) => void;
 }
 
-type PresetId = 'home' | 'search' | 'resolve' | 'servers' | 'generate';
+type PresetId = 'config' | 'home' | 'search' | 'resolve' | 'servers' | 'generate';
 
 interface PresetDef {
   id: PresetId;
@@ -30,6 +32,15 @@ interface PresetDef {
 }
 
 const PRESETS: PresetDef[] = [
+  {
+    id: 'config',
+    method: 'GET',
+    path: '/api/u/config',
+    labelEn: 'Remote JSON Config',
+    labelBn: 'রিমোট JSON কনফিগ',
+    descEn: 'Live admin-controlled setup JSON for external apps, websites, and player branding.',
+    descBn: 'অন্য যেকোনো App বা Website অটো-সেটআপের জন্য অ্যাডমিন নিয়ন্ত্রিত JSON।',
+  },
   {
     id: 'home',
     method: 'GET',
@@ -169,6 +180,9 @@ export function ApiGuideView({ lang, onOpenDownloadPage }: ApiGuideViewProps) {
   const activePreset = PRESETS.find((p) => p.id === preset) || PRESETS[0];
 
   const buildRequestUrl = () => {
+    if (preset === 'config') {
+      return '/api/u/config';
+    }
     if (preset === 'home') {
       return filterSrc !== 'all' ? `/api/u/home?src=${encodeURIComponent(filterSrc)}` : '/api/u/home';
     }
@@ -505,6 +519,17 @@ export function ApiGuideView({ lang, onOpenDownloadPage }: ApiGuideViewProps) {
                 {summaryLine && <span className="text-[#F2F2F3]">{summaryLine}</span>}
               </div>
 
+              {preset === 'resolve' && httpStatus && httpStatus < 400 && (
+                <a
+                  href={`/watch?src=${encodeURIComponent(srcParam)}&id=${encodeURIComponent(idParam)}&name=${encodeURIComponent(titleParam)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 rounded-lg bg-[#26262C] hover:bg-[#32323A] text-white text-xs font-semibold"
+                >
+                  <Play className="w-3.5 h-3.5 fill-white" />
+                  {lang === 'bn' ? 'আমার প্লেয়ারে চালান' : 'Open in My Player'}
+                </a>
+              )}
               {generatedLink?.link_id && (
                 <button
                   type="button"
@@ -523,6 +548,9 @@ export function ApiGuideView({ lang, onOpenDownloadPage }: ApiGuideViewProps) {
           </div>
         )}
       </div>
+
+      {/* Live Video Player Tester */}
+      <PlayerTesterCard lang={lang} initialSrc="s1" initialId="lucifer-UQASHYbVPB2" />
 
       {/* 6-Server Reference */}
       <div className="bg-[#17171B] border border-[#26262C] rounded-2xl p-5 sm:p-6 space-y-4">
@@ -556,6 +584,9 @@ export function ApiGuideView({ lang, onOpenDownloadPage }: ApiGuideViewProps) {
         </div>
       </div>
 
+      {/* Complete Bilingual API, Remote JSON & Player Lock Setup Guide */}
+      <SetupGuideSection />
+
       {/* Endpoints Cheat Sheet */}
       <div className="bg-[#17171B] border border-[#26262C] rounded-2xl p-5 sm:p-6 space-y-4">
         <div className="flex items-center gap-2">
@@ -585,6 +616,15 @@ export function ApiGuideView({ lang, onOpenDownloadPage }: ApiGuideViewProps) {
               </div>
               <div>
                 <span className="text-[#F5B13D]">POST</span> /api/links/generate
+              </div>
+              <div>
+                <span className="text-[#2FBF71]">GET</span> /api/u/config (Alias: /config)
+              </div>
+              <div>
+                <span className="text-[#2FBF71]">GET</span> /api/u/stream?url=...&amp;src=...
+              </div>
+              <div>
+                <span className="text-[#2FBF71]">GET</span> /watch?src=s1&amp;id=... (Embed Player)
               </div>
               <div>
                 <span className="text-[#2FBF71]">GET</span> /d/:linkId?token=...

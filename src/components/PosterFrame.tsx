@@ -5,9 +5,10 @@ interface PosterFrameProps {
   src?: string;
   alt: string;
   className?: string;
+  priority?: boolean;
 }
 
-export function PosterFrame({ src, alt, className = '' }: PosterFrameProps) {
+export function PosterFrame({ src, alt, className = '', priority = false }: PosterFrameProps) {
   const [failed, setFailed] = useState(false);
 
   if (!src || failed) {
@@ -26,7 +27,9 @@ export function PosterFrame({ src, alt, className = '' }: PosterFrameProps) {
       src={src}
       alt={alt}
       referrerPolicy="no-referrer"
-      loading="lazy"
+      loading={priority ? 'eager' : 'lazy'}
+      decoding="async"
+      fetchPriority={priority ? 'high' : 'auto'}
       onError={() => setFailed(true)}
       className={`object-cover bg-[#121216] border border-[#26262C] ${className}`}
     />

@@ -18,12 +18,14 @@ import type {
   EpisodeGroup,
   GeneratedLinkRecord,
   LangCode,
+  RemotePlayerConfig,
   ServerId,
   StreamOption,
   UniversalMediaPayload,
 } from '../types/cinedor';
 import { t } from '../i18n/translations';
 import { PosterFrame } from './PosterFrame';
+import { CinedorPlayer } from './CinedorPlayer';
 
 interface BrandedDownloadPageProps {
   lang: LangCode;
@@ -72,6 +74,16 @@ export function BrandedDownloadPage({ lang, linkId, token, onBack }: BrandedDown
   const [copied, setCopied] = useState(false);
   const [countdown, setCountdown] = useState('');
   const [activeStream, setActiveStream] = useState<StreamOption | null>(null);
+  const [playerConfig, setPlayerConfig] = useState<Partial<RemotePlayerConfig> | undefined>(undefined);
+
+  useEffect(() => {
+    fetch('/api/u/config')
+      .then((r) => r.json())
+      .then((j) => {
+        if (j?.player) setPlayerConfig(j.player);
+      })
+      .catch(() => {});
+  }, []);
 
   const fetchLinkData = async (prefer?: ServerId) => {
     setLoading(true);
@@ -460,27 +472,40 @@ export function BrandedDownloadPage({ lang, linkId, token, onBack }: BrandedDown
         </div>
       </div>
 
-      {/* Inline Stream Preview (only when user clicks Play Stream on a direct MP4) */}
-      {activeStream && activeStream.type === 'mp4' && (
+      {/* Branded CINEDOR Player (MP4, HLS & Embeds — locked to our player) */}
+      {activeStream && (activeStream.type === 'mp4' || activeStream.type === 'hls' || activeStream.type === 'embed') && (
         <div className="bg-[#17171B] border border-[#26262C] rounded-2xl p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <span className="font-semibold text-[#F2F2F3] truncate">
-              {getPublicServerLabel(activeStream.src)} · {activeStream.quality}
+              {getPublicServerLabel(activeStream.src)} · {activeStream.quality} · {activeStream.type.toUpperCase()}
             </span>
-            <button
-              type="button"
-              onClick={() => setActiveStream(null)}
-              className="min-h-[36px] px-3 rounded-lg bg-[#0F0F12] border border-[#26262C] text-xs text-[#A3A3AB] hover:text-[#F2F2F3] cursor-pointer shrink-0"
-            >
-              {lang === 'bn' ? 'প্লেয়ার বন্ধ করুন' : 'Close Player'}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <a
+                href={`/watch?src=${encodeURIComponent(link.src)}&id=${encodeURIComponent(link.external_id)}&name=${encodeURIComponent(media.item.name || link.title)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-lg bg-[#E50914] hover:bg-[#C80812] text-xs font-semibold text-white"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                {t(lang, 'playInMyPlayer')}
+              </a>
+              <button
+                type="button"
+                onClick={() => setActiveStream(null)}
+                className="min-h-[36px] px-3 rounded-lg bg-[#0F0F12] border border-[#26262C] text-xs text-[#A3A3AB] hover:text-[#F2F2F3] cursor-pointer"
+              >
+                {lang === 'bn' ? 'প্লেয়ার বন্ধ করুন' : 'Close Player'}
+              </button>
+            </div>
           </div>
-          <video
-            controls
-            autoPlay
-            playsInline
-            src={activeStream.url}
-            className="w-full max-h-[460px] rounded-xl bg-black"
+          <CinedorPlayer
+            title={media.item.name || media.item.title}
+            poster={media.item.poster || link.poster}
+            streams={filteredStreams}
+            downloads={filteredDownloads}
+            initialStream={activeStream}
+            playerConfig={playerConfig}
+            lang={lang}
           />
         </div>
       )}
@@ -501,15 +526,22 @@ export function BrandedDownloadPage({ lang, linkId, token, onBack }: BrandedDown
             </div>
 
             <div className="space-y-3">
-              {filteredDownloads.map((dl) => (
+              {filteredDownloads.map((dl, idx) => (
                 <div
                   key={dl.id}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0F0F12] border border-[#26262C]"
+                  className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0F0F12] border ${
+                    idx === 0 ? 'border-[#2FBF71]/45' : 'border-[#26262C]'
+                  }`}
                 >
                   <div className="min-w-0">
                     <div className="font-semibold text-sm text-[#F2F2F3]">
                       {dl.quality} · {dl.format}
                       {dl.size ? <span className="font-mono tabular-nums text-[#A3A3AB]"> · {dl.size}</span> : ''}
+                      {idx === 0 && (
+                        <span className="ml-2 text-[11px] font-mono text-[#2FBF71]">
+                          · {lang === 'bn' ? 'সেরা কোয়ালিটি' : 'Best Quality'}
+                        </span>
+                      )}
                     </div>
                     <div className="text-xs text-[#A3A3AB] mt-0.5 truncate">
                       {getPublicServerLabel(dl.src)}
@@ -573,40 +605,35 @@ export function BrandedDownloadPage({ lang, linkId, token, onBack }: BrandedDown
             )
           ) : (
             <div className="space-y-3">
-              {filteredStreams.map((st) => (
+              {filteredStreams.map((st, idx) => (
                 <div
                   key={st.id}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0F0F12] border border-[#26262C]"
+                  className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-[#0F0F12] border ${
+                    idx === 0 ? 'border-[#2FBF71]/45' : 'border-[#26262C]'
+                  }`}
                 >
                   <div className="min-w-0">
                     <div className="font-semibold text-sm text-[#F2F2F3]">
                       {st.quality} · {st.type.toUpperCase()}
+                      {idx === 0 && (
+                        <span className="ml-2 text-[11px] font-mono text-[#2FBF71]">
+                          · {lang === 'bn' ? 'সেরা কোয়ালিটি' : 'Best Quality'}
+                        </span>
+                      )}
                     </div>
                     <div className="text-xs text-[#A3A3AB] mt-0.5 truncate">
                       {getPublicServerLabel(st.src)}
                       {st.language ? ` · ${st.language}` : ''}
                     </div>
                   </div>
-                  {st.type === 'mp4' ? (
-                    <button
-                      type="button"
-                      onClick={() => setActiveStream(st)}
-                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-[38px] px-4 rounded-xl bg-[#26262C] hover:bg-[#32323A] text-[#F2F2F3] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Play className="w-3.5 h-3.5" />
-                      {t(lang, 'watchStream')}
-                    </button>
-                  ) : (
-                    <a
-                      href={st.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-[38px] px-4 rounded-xl bg-[#26262C] hover:bg-[#32323A] text-[#F2F2F3] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      {st.type === 'embed' ? t(lang, 'openEmbed') : t(lang, 'watchStream')}
-                    </a>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveStream(st)}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-[38px] px-4 rounded-xl bg-[#26262C] hover:bg-[#32323A] text-[#F2F2F3] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    {t(lang, 'playInMyPlayer')}
+                  </button>
                 </div>
               ))}
             </div>

@@ -15,6 +15,7 @@ import {
   LogOut,
   Plus,
   Trash2,
+  SlidersHorizontal,
 } from 'lucide-react';
 import type {
   ApiKeyRecord,
@@ -25,13 +26,14 @@ import type {
   ServerHealthRecord,
 } from '../types/cinedor';
 import { t } from '../i18n/translations';
+import { RemoteConfigTab } from './RemoteConfigTab';
 
 interface AdminDashboardProps {
   lang: LangCode;
   onOpenDownloadPage: (linkId: string, token: string) => void;
 }
 
-type AdminTab = 'overview' | 'servers' | 'broken' | 'links' | 'keys' | 'logs' | 'export';
+type AdminTab = 'overview' | 'config' | 'servers' | 'broken' | 'links' | 'keys' | 'logs' | 'export';
 
 interface OverviewPayload {
   today: { requests: number; errors: number; clicks: number };
@@ -341,6 +343,7 @@ export function AdminDashboard({ lang, onOpenDownloadPage }: AdminDashboardProps
 
   const navItems: Array<{ id: AdminTab; label: string; icon: React.ReactNode }> = [
     { id: 'overview', label: t(lang, 'tabOverview'), icon: <Shield className="w-4 h-4 shrink-0" /> },
+    { id: 'config', label: t(lang, 'tabConfig'), icon: <SlidersHorizontal className="w-4 h-4 shrink-0" /> },
     { id: 'servers', label: t(lang, 'tabServers'), icon: <Server className="w-4 h-4 shrink-0" /> },
     { id: 'broken', label: t(lang, 'tabBroken'), icon: <AlertOctagon className="w-4 h-4 shrink-0" /> },
     { id: 'links', label: t(lang, 'tabLinks'), icon: <Link2 className="w-4 h-4 shrink-0" /> },
@@ -539,6 +542,10 @@ export function AdminDashboard({ lang, onOpenDownloadPage }: AdminDashboardProps
               </div>
             </div>
           </>
+        )}
+
+        {tab === 'config' && (
+          <RemoteConfigTab lang={lang} adminFetch={adminFetch} />
         )}
 
         {tab === 'servers' && (

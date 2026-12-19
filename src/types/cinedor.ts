@@ -44,6 +44,8 @@ export interface StreamOption {
   quality: string;
   language: string;
   url: string;
+  proxyUrl?: string;
+  playerUrl?: string;
   provider?: string;
   note?: string;
   season?: number;
@@ -54,6 +56,8 @@ export interface EpisodeGroup {
   season: number;
   episode: number;
   title: string;
+  bestDownload?: DownloadOption | null;
+  bestStream?: StreamOption | null;
   streams: StreamOption[];
   downloads: DownloadOption[];
 }
@@ -86,6 +90,9 @@ export interface UniversalMediaPayload {
   languages: string[];
   subtitles: string[];
   dubInfo: string;
+  bestDownload?: DownloadOption | null;
+  bestStream?: StreamOption | null;
+  playerUrl?: string;
   downloadOptions: DownloadOption[];
   streamOptions: StreamOption[];
   episodes: EpisodeGroup[];
@@ -174,3 +181,89 @@ export interface ApiKeyRecord {
   last: number;
   state: 'active' | 'expired' | 'off';
 }
+
+export interface RemoteConfigServer {
+  enabled: boolean;
+  priority: number;
+  name: string;
+}
+
+export interface RemotePlayerConfig {
+  brandName: string;
+  accentColor: string;
+  logoText: string;
+  watermarkText: string;
+  watermarkEnabled: boolean;
+  autoplay: boolean;
+  allowDownloadButton: boolean;
+  allowQualitySwitch: boolean;
+  allowSpeedControl: boolean;
+  allowPip: boolean;
+  allowIframeEmbed: boolean;
+  embedUrlTemplate: string;
+  defaultQuality: 'auto' | 'best' | '1080p' | '720p' | '480p' | '360p';
+  proxyMode: 'auto' | 'always' | 'direct';
+  lockToMyPlayer: boolean;
+  allowedEmbedOrigins: string;
+}
+
+export interface RemoteConfig {
+  schemaVersion: number;
+  updatedAt: number;
+  appName: string;
+  apiBaseUrl: string;
+  customConfigPath?: string;
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  requireApiKey?: boolean;
+  features: {
+    home: boolean;
+    search: boolean;
+    downloads: boolean;
+    streaming: boolean;
+    liveTv: boolean;
+    sports: boolean;
+    subtitles: boolean;
+  };
+  servers: Record<ServerId, RemoteConfigServer>;
+  player: RemotePlayerConfig;
+  appUpdate: {
+    latestVersion: string;
+    minVersion: string;
+    forceUpdate: boolean;
+    updateUrl: string;
+    message: string;
+  };
+  notice: {
+    enabled: boolean;
+    title: string;
+    message: string;
+    ctaText: string;
+    ctaUrl: string;
+  };
+  ads: {
+    enabled: boolean;
+    provider: 'none' | 'admob' | 'unity' | 'applovin' | 'vast' | 'custom';
+    bannerId: string;
+    interstitialId: string;
+    vastUrl: string;
+  };
+  endpoints?: {
+    config: string;
+    customConfig?: string;
+    health: string;
+    home: string;
+    list: string;
+    search: string;
+    resolve: string;
+    episode: string;
+    servers: string;
+    tv: string;
+    generateLink: string;
+    streamProxy: string;
+    playerEmbed: string;
+    playerDirect: string;
+  };
+  extra?: Record<string, string | number | boolean>;
+}
+

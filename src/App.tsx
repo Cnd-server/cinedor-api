@@ -8,6 +8,8 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { MediaResolveModal } from './components/MediaResolveModal';
 import { BrandedDownloadPage } from './components/BrandedDownloadPage';
 import { ApiGuideView } from './components/ApiGuideView';
+import { WatchPage } from './components/WatchPage';
+import { fetchFastJson, peekCached, prefetchJson } from './lib/fastApi';
 
 type ActiveRoute =
   | { view: 'catalog' }
@@ -15,6 +17,7 @@ type ActiveRoute =
   | { view: 'servers' }
   | { view: 'api' }
   | { view: 'admin' }
+  | { view: 'watch' }
   | { view: 'download'; linkId: string; token: string };
 
 function parseInitialRoute(): ActiveRoute {
@@ -35,6 +38,9 @@ function parseInitialRoute(): ActiveRoute {
   }
   if (path === '/generator') {
     return { view: 'generator' };
+  }
+  if (path === '/watch') {
+    return { view: 'watch' };
   }
   return { view: 'catalog' };
 }
@@ -59,10 +65,22 @@ export default function App() {
   }, []);
 
   const loadServers = async (probe = false) => {
-    setServersLoading(true);
+    const url = '/api/u/servers' + (probe ? '?probe=1' : '');
+    const cached = !probe ? peekCached<{ ok?: boolean; servers?: ServerHealthRecord[] }>(url) : null;
+    if (cached?.ok && cached.servers) {
+      setServers(cached.servers);
+      setServersLoading(false);
+    } else {
+      setServersLoading(true);
+    }
     try {
-      const res = await fetch('/api/u/servers' + (probe ? '?probe=1' : ''));
-      const json = await res.json();
+      const json = await fetchFastJson<{ ok?: boolean; servers?: ServerHealthRecord[] }>(url, {
+        force: probe,
+        freshMs: 60 * 1000,
+        onUpdate: (fresh) => {
+          if (fresh?.ok) setServers(fresh.servers || []);
+        },
+      });
       if (json.ok) setServers(json.servers || []);
     } catch {
       // ignore
@@ -76,6 +94,18 @@ export default function App() {
       loadServers(false);
     }
   }, [route.view]);
+
+  // Silently prefetch home config & server health so tab switches feel instantaneous
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      prefetchJson('/api/u/config', 60 * 1000);
+      prefetchJson('/api/u/servers', 60 * 1000);
+      if (route.view !== 'catalog' && route.view !== 'generator') {
+        prefetchJson('/api/u/home', 2 * 60 * 1000);
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+  }, []);
 
   const openDownloadPage = (linkId: string, token: string) => {
     setSelectedItem(null);
@@ -128,6 +158,10 @@ export default function App() {
       icon: <Shield className="w-4 h-4" />,
     },
   ];
+
+  if (route.view === 'watch') {
+    return <WatchPage lang={lang} />;
+  }
 
   return (
     <div className="min-h-screen bg-[#0B0B0D] text-[#F2F2F3] flex flex-col">

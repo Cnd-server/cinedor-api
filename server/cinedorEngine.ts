@@ -190,19 +190,47 @@ export async function getText(
 }
 
 const memCache = new Map<string, { at: number; value: unknown }>();
+const inflightCache = new Map<string, Promise<unknown>>();
 async function cached<T>(key: string, minutes: number, fn: () => Promise<T>): Promise<T> {
+  const now = Date.now();
+  const ttlMs = minutes * 60000;
   const hit = memCache.get(key);
-  if (hit && Date.now() - hit.at < minutes * 60000) {
-    return hit.value as T;
-  }
-  const value = await fn().catch(() => null as T);
-  if (value != null && (!Array.isArray(value) || value.length > 0)) {
-    memCache.set(key, { at: Date.now(), value });
-    if (memCache.size > 600) {
-      for (const k of [...memCache.keys()].slice(0, 150)) memCache.delete(k);
+  if (hit) {
+    const age = now - hit.at;
+    if (age < ttlMs) return hit.value as T;
+    // Stale-while-revalidate: return stale data instantly while refreshing in background
+    if (age < ttlMs * 12) {
+      if (!inflightCache.has(key)) {
+        const bg = fn()
+          .then((val) => {
+            if (val != null && (!Array.isArray(val) || val.length > 0)) {
+              memCache.set(key, { at: Date.now(), value: val });
+            }
+            return val;
+          })
+          .catch(() => hit.value as T)
+          .finally(() => inflightCache.delete(key));
+        inflightCache.set(key, bg);
+      }
+      return hit.value as T;
     }
   }
-  return value;
+  const existing = inflightCache.get(key);
+  if (existing) return existing as Promise<T>;
+  const promise = fn()
+    .then((value) => {
+      if (value != null && (!Array.isArray(value) || value.length > 0)) {
+        memCache.set(key, { at: Date.now(), value });
+        if (memCache.size > 1500) {
+          for (const k of [...memCache.keys()].slice(0, 350)) memCache.delete(k);
+        }
+      }
+      return value;
+    })
+    .catch(() => (hit ? (hit.value as T) : (null as T)))
+    .finally(() => inflightCache.delete(key));
+  inflightCache.set(key, promise);
+  return promise;
 }
 
 const within = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
@@ -421,14 +449,17 @@ export const s2Detail = (path: string): Promise<RawS2Detail | null> =>
 
 export async function s2Qualities(path: string, se: number, ep: number): Promise<RawS2Stream[]> {
   if (isOff('s2')) return [];
-  const j = await getJson<{ streams?: RawS2Stream[] }>(
-    `${ENV_CFG.S2_URL}/qualities?path=${enc(path)}${ep ? `&season=${se}&ep=${ep}` : ''}`,
-    15000,
-    's2',
-    '/qualities',
-    path
-  );
-  return j?.streams || [];
+  const res = await cached(`s2q_${path}_${se || 0}_${ep || 0}`, 10, async () => {
+    const j = await getJson<{ streams?: RawS2Stream[] }>(
+      `${ENV_CFG.S2_URL}/qualities?path=${enc(path)}${ep ? `&season=${se}&ep=${ep}` : ''}`,
+      15000,
+      's2',
+      '/qualities',
+      path
+    );
+    return j?.streams || [];
+  });
+  return res || [];
 }
 
 // ====================================================================================
@@ -843,18 +874,19 @@ export async function s1Detail(rawId: string, targetSeason = 0, targetEp = 0): P
     const origDub = audioDubs.find((d) => d.original) || audioDubs.find((d) => d.detailPath === detailPath);
     const origLang = normalizeMbLangLabel(origDub?.lanName || item.lang || '');
     const altDubs = audioDubs.filter((d) => !d.original && d.detailPath !== detailPath);
-    const prefDub =
-      altDubs.find((d) => /bangla|bengali/i.test(String(d.lanName || ''))) ||
-      altDubs.find((d) => /hindi/i.test(String(d.lanName || ''))) ||
-      altDubs[0] ||
-      null;
-    const prefDubLang = prefDub ? normalizeMbLangLabel(prefDub.lanName || '') || 'Dub' : '';
+    const banglaDub = altDubs.find((d) => /bangla|bengali/i.test(String(d.lanName || '')));
+    const hindiDub = altDubs.find((d) => /hindi/i.test(String(d.lanName || '')) && d.detailPath !== banglaDub?.detailPath);
+    const selectedDubs: MbDubRaw[] = [];
+    if (banglaDub) selectedDubs.push(banglaDub);
+    if (hindiDub) selectedDubs.push(hindiDub);
+    if (selectedDubs.length === 0 && altDubs[0]) selectedDubs.push(altDubs[0]);
+
     const dubLanguages = [
       ...new Set(
         [origLang, ...audioDubs.map((d) => normalizeMbLangLabel(d.lanName || ''))].filter(Boolean)
       ),
     ];
-    if (prefDub) {
+    if (selectedDubs.length > 0) {
       item.dub = true;
     }
     if (!item.lang && origLang) {
@@ -862,21 +894,28 @@ export async function s1Detail(rawId: string, targetSeason = 0, targetEp = 0): P
     }
 
     const fetchCombined = async (seNum: number, epNum: number) => {
-      const [origRes, dubRes] = await Promise.all([
+      const [origRes, ...dubResults] = await Promise.all([
         mbEpisodeStreams(subjectId, detailPath, seNum, epNum, origLang || item.lang || '', false),
-        prefDub && prefDub.subjectId && prefDub.detailPath
-          ? mbEpisodeStreams(prefDub.subjectId, prefDub.detailPath, seNum, epNum, prefDubLang, true)
-          : Promise.resolve({ files: [] as S1FileEntry[], subtitles: [] as string[] }),
+        ...selectedDubs.map((dub) =>
+          mbEpisodeStreams(
+            String(dub.subjectId),
+            String(dub.detailPath),
+            seNum,
+            epNum,
+            normalizeMbLangLabel(dub.lanName || '') || 'Dub',
+            true
+          )
+        ),
       ]);
       const seenUrls = new Set<string>();
       const files: S1FileEntry[] = [];
-      for (const f of [...dubRes.files, ...origRes.files]) {
+      for (const f of [...dubResults.flatMap((r) => r.files), ...origRes.files]) {
         if (!f.url || seenUrls.has(f.url)) continue;
         seenUrls.add(f.url);
         files.push(f);
       }
-      files.sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0));
-      const subtitles = [...new Set([...origRes.subtitles, ...dubRes.subtitles])];
+      files.sort((a, b) => parseResNumber(b.quality) - parseResNumber(a.quality));
+      const subtitles = [...new Set([...origRes.subtitles, ...dubResults.flatMap((r) => r.subtitles)])];
       return { files, subtitles };
     };
 
@@ -2059,24 +2098,27 @@ async function findOnS4(it: MediaItem): Promise<MediaItem | null> {
 }
 
 export async function twinsFor(it: MediaItem) {
-  const [s1, s2, s4, s5, s6, rt, s3] = await Promise.all([
-    it.src !== 's1' ? within(findOnS1(it), 9000, null) : Promise.resolve(null),
-    within(findOnS2(it), 9000, null),
-    within(findOnS4(it), 9000, null),
-    within(findOnS5(it), 9000, null),
-    within(findOnS6(it), 9000, null),
-    within(rtFor(it), 10000, null),
-    it.kind === 'movie' ? within(findOnS3(it), 9000, null) : Promise.resolve(null),
-  ]);
-  const out: Array<{ src: ServerId; id: string; title: string; detail: string }> = [];
-  if (s1) out.push({ src: 's1', id: s1.path, title: s1.title, detail: `/detail?src=s1&id=${enc(s1.path)}` });
-  if (s2) out.push({ src: 's2', id: s2.path, title: s2.title, detail: `/detail?src=s2&id=${enc(s2.path)}` });
-  if (s4) out.push({ src: 's4', id: s4.path, title: s4.title, detail: `/detail?src=s4&id=${enc(s4.path)}` });
-  if (s5) out.push({ src: 's5', id: s5.path, title: s5.title, detail: `/detail?src=s5&id=${enc(s5.path)}` });
-  if (s6) out.push({ src: 's6', id: s6.path, title: s6.title, detail: `/detail?src=s6&id=${enc(s6.path)}` });
-  if (rt) out.push({ src: 'rt', id: rt.item.path, title: rt.item.title, detail: `/detail?src=rt&id=${enc(rt.item.path)}` });
-  if (s3) out.push({ src: 's3', id: s3.path, title: s3.title, detail: `/detail?src=s3&id=${enc(s3.path)}` });
-  return out;
+  const tKey = `twins_${it.src}_${it.kind}_${keyOf(it.name || it.title)}_${it.year || ''}`;
+  return cached(tKey, 15, async () => {
+    const [s1, s2, s4, s5, s6, rt, s3] = await Promise.all([
+      it.src !== 's1' ? within(findOnS1(it), 5000, null) : Promise.resolve(null),
+      within(findOnS2(it), 5000, null),
+      within(findOnS4(it), 5000, null),
+      within(findOnS5(it), 5000, null),
+      within(findOnS6(it), 5000, null),
+      within(rtFor(it), 5500, null),
+      it.kind === 'movie' ? within(findOnS3(it), 5000, null) : Promise.resolve(null),
+    ]);
+    const out: Array<{ src: ServerId; id: string; title: string; detail: string }> = [];
+    if (s1) out.push({ src: 's1', id: s1.path, title: s1.title, detail: `/detail?src=s1&id=${enc(s1.path)}` });
+    if (s2) out.push({ src: 's2', id: s2.path, title: s2.title, detail: `/detail?src=s2&id=${enc(s2.path)}` });
+    if (s4) out.push({ src: 's4', id: s4.path, title: s4.title, detail: `/detail?src=s4&id=${enc(s4.path)}` });
+    if (s5) out.push({ src: 's5', id: s5.path, title: s5.title, detail: `/detail?src=s5&id=${enc(s5.path)}` });
+    if (s6) out.push({ src: 's6', id: s6.path, title: s6.title, detail: `/detail?src=s6&id=${enc(s6.path)}` });
+    if (rt) out.push({ src: 'rt', id: rt.item.path, title: rt.item.title, detail: `/detail?src=rt&id=${enc(rt.item.path)}` });
+    if (s3) out.push({ src: 's3', id: s3.path, title: s3.title, detail: `/detail?src=s3&id=${enc(s3.path)}` });
+    return out;
+  });
 }
 
 function interleaveLists(...lists: MediaItem[][]): MediaItem[] {
@@ -2106,98 +2148,107 @@ export const CATS: Record<string, { title: string; s2: (it: MediaItem) => boolea
 };
 
 export async function getHomeCatalog(srcFilter?: string) {
-  await adultSet();
-  const [s1, latest, s6, s5, s4, s3, rt] = await Promise.all([
-    !srcFilter || srcFilter === 'all' || srcFilter === 's1' ? within(s1Home(), 10000, []) : Promise.resolve([]),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's2' ? within(s2Home(), 10000, []) : Promise.resolve([]),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's6'
-      ? within(s6List('/api/movies', 1), 10000, { items: [], more: false })
-      : Promise.resolve({ items: [], more: false }),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's5'
-      ? within(s5List('/movies/', 1), 10000, { items: [], more: false })
-      : Promise.resolve({ items: [], more: false }),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's4'
-      ? within(s4List('/home', 1), 10000, { items: [], more: false })
-      : Promise.resolve({ items: [], more: false }),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's3' ? within(s3List(1), 9000, []) : Promise.resolve([]),
-    !srcFilter || srcFilter === 'all' || srcFilter === 'rt'
-      ? within(rtList('/', 1), 9000, { items: [], pages: 0 })
-      : Promise.resolve({ items: [], pages: 0 }),
-  ]);
-  const interleaved = interleaveLists(latest, s1, s6.items, s5.items, s4.items, s3, rt.items);
-  const merged = mergeItems(interleaved).filter((it) => !it.adult);
-  const finalItems =
-    srcFilter && srcFilter !== 'all'
-      ? merged.filter((it) => it.src === srcFilter || (it.also || []).some((a) => a.src === srcFilter))
-      : merged;
-  return {
-    ok: true,
-    sections: [{ id: 'new', title: 'Latest Updates', items: finalItems.slice(0, 48) }],
-    categories: Object.entries(CATS).map(([id, c]) => ({ id, title: c.title })),
-  };
+  const fKey = `home_all_${srcFilter || 'all'}`;
+  return cached(fKey, 8, async () => {
+    await adultSet();
+    const [s1, latest, s6, s5, s4, s3, rt] = await Promise.all([
+      !srcFilter || srcFilter === 'all' || srcFilter === 's1' ? within(s1Home(), 4500, []) : Promise.resolve([]),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's2' ? within(s2Home(), 4500, []) : Promise.resolve([]),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's6'
+        ? within(s6List('/api/movies', 1), 4500, { items: [], more: false })
+        : Promise.resolve({ items: [], more: false }),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's5'
+        ? within(s5List('/movies/', 1), 4500, { items: [], more: false })
+        : Promise.resolve({ items: [], more: false }),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's4'
+        ? within(s4List('/home', 1), 4500, { items: [], more: false })
+        : Promise.resolve({ items: [], more: false }),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's3' ? within(s3List(1), 4500, []) : Promise.resolve([]),
+      !srcFilter || srcFilter === 'all' || srcFilter === 'rt'
+        ? within(rtList('/', 1), 4500, { items: [], pages: 0 })
+        : Promise.resolve({ items: [], pages: 0 }),
+    ]);
+    const interleaved = interleaveLists(latest, s1, s6.items, s5.items, s4.items, s3, rt.items);
+    const merged = mergeItems(interleaved).filter((it) => !it.adult);
+    const finalItems =
+      srcFilter && srcFilter !== 'all'
+        ? merged.filter((it) => it.src === srcFilter || (it.also || []).some((a) => a.src === srcFilter))
+        : merged;
+    return {
+      ok: true,
+      sections: [{ id: 'new', title: 'Latest Updates', items: finalItems.slice(0, 48) }],
+      categories: Object.entries(CATS).map(([id, c]) => ({ id, title: c.title })),
+    };
+  });
 }
 
 export async function getCategoryCatalog(cat: string, page = 1, srcFilter?: string) {
   const c = CATS[cat];
   if (!c) return { ok: false, error: 'Unknown category', items: [] as MediaItem[], more: false };
-  await adultSet();
-  const [s1, a, s6, s5, b, s3, r] = await Promise.all([
-    !srcFilter || srcFilter === 'all' || srcFilter === 's1'
-      ? within(s1List(cat, page), 10000, { items: [], more: false })
-      : Promise.resolve({ items: [], more: false }),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's2'
-      ? within(s2List(page), 10000, { items: [], maxPage: 0 })
-      : Promise.resolve({ items: [], maxPage: 0 }),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's6'
-      ? within(s6List(c.s6, page), 10000, { items: [], more: false })
-      : Promise.resolve({ items: [], more: false }),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's5'
-      ? within(s5List(c.s5, page), 10000, { items: [], more: false })
-      : Promise.resolve({ items: [], more: false }),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's4'
-      ? within(s4List(c.s4, page), 10000, { items: [], more: false })
-      : Promise.resolve({ items: [], more: false }),
-    (!srcFilter || srcFilter === 'all' || srcFilter === 's3') && (cat === 'new' || cat === 'movies' || cat === 'hindi' || cat === 'bangla' || cat === 'south')
-      ? within(s3List(page), 9000, [])
-      : Promise.resolve([]),
-    c.rt && (!srcFilter || srcFilter === 'all' || srcFilter === 'rt')
-      ? within(rtList(c.rt, page), 10000, { items: [], pages: 0 })
-      : Promise.resolve({ items: [], pages: 0 }),
-  ]);
-  const s2Filtered = a.items.filter(c.s2);
-  const interleaved = interleaveLists(s2Filtered, s1.items, s6.items, s5.items, b.items, s3, r.items);
-  const items = byNewest(mergeItems(interleaved)).filter((it) => !it.adult);
-  return {
-    ok: true,
-    cat,
-    title: c.title,
-    page,
-    more: Boolean(s1.more || b.more || s6.more || s5.more || (a.maxPage && page < a.maxPage) || (r.pages && page < r.pages)),
-    items,
-  };
+  const cKey = `cat_all_${cat}_${page}_${srcFilter || 'all'}`;
+  return cached(cKey, 8, async () => {
+    await adultSet();
+    const [s1, a, s6, s5, b, s3, r] = await Promise.all([
+      !srcFilter || srcFilter === 'all' || srcFilter === 's1'
+        ? within(s1List(cat, page), 4500, { items: [], more: false })
+        : Promise.resolve({ items: [], more: false }),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's2'
+        ? within(s2List(page), 4500, { items: [], maxPage: 0 })
+        : Promise.resolve({ items: [], maxPage: 0 }),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's6'
+        ? within(s6List(c.s6, page), 4500, { items: [], more: false })
+        : Promise.resolve({ items: [], more: false }),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's5'
+        ? within(s5List(c.s5, page), 4500, { items: [], more: false })
+        : Promise.resolve({ items: [], more: false }),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's4'
+        ? within(s4List(c.s4, page), 4500, { items: [], more: false })
+        : Promise.resolve({ items: [], more: false }),
+      (!srcFilter || srcFilter === 'all' || srcFilter === 's3') && (cat === 'new' || cat === 'movies' || cat === 'hindi' || cat === 'bangla' || cat === 'south')
+        ? within(s3List(page), 4500, [])
+        : Promise.resolve([]),
+      c.rt && (!srcFilter || srcFilter === 'all' || srcFilter === 'rt')
+        ? within(rtList(c.rt, page), 4500, { items: [], pages: 0 })
+        : Promise.resolve({ items: [], pages: 0 }),
+    ]);
+    const s2Filtered = a.items.filter(c.s2);
+    const interleaved = interleaveLists(s2Filtered, s1.items, s6.items, s5.items, b.items, s3, r.items);
+    const items = byNewest(mergeItems(interleaved)).filter((it) => !it.adult);
+    return {
+      ok: true,
+      cat,
+      title: c.title,
+      page,
+      more: Boolean(s1.more || b.more || s6.more || s5.more || (a.maxPage && page < a.maxPage) || (r.pages && page < r.pages)),
+      items,
+    };
+  });
 }
 
 export async function searchAllServers(text: string, srcFilter?: string): Promise<MediaItem[]> {
   const q = text.trim().slice(0, 80);
   if (q.length < 2) return [];
-  await adultSet();
-  const [s1Hits, a, s6Hits, s5Hits, b, d, r] = await Promise.all([
-    !srcFilter || srcFilter === 'all' || srcFilter === 's1' ? within(s1Search(q), 10000, []) : Promise.resolve([]),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's2' ? within(s2Search(q), 10000, []) : Promise.resolve([]),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's6' ? within(s6Search(q), 10000, []) : Promise.resolve([]),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's5' ? within(s5Search(q), 10000, []) : Promise.resolve([]),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's4' ? within(s4Search(q), 10000, []) : Promise.resolve([]),
-    !srcFilter || srcFilter === 'all' || srcFilter === 's3' ? within(s3Search(q), 10000, []) : Promise.resolve([]),
-    !srcFilter || srcFilter === 'all' || srcFilter === 'rt' ? within(rtSearch(q), 8000, []) : Promise.resolve([]),
-  ]);
-  const all = mergeItems(interleaveLists(a, s1Hits, s6Hits, s5Hits, b, d, r)).filter((it) => !it.adult);
-  const kq = keyOf(q);
-  const words = kq.split(' ').filter(Boolean);
-  const score = (it: MediaItem) => {
-    const k = keyOf(it.name);
-    return k === kq ? 0 : k.startsWith(kq) ? 1 : words.every((w) => k.includes(w)) ? 2 : 3;
-  };
-  return all.sort((x, y) => score(x) - score(y));
+  const sKey = `search_all_${srcFilter || 'all'}_${keyOf(q)}`;
+  return cached(sKey, 5, async () => {
+    await adultSet();
+    const [s1Hits, a, s6Hits, s5Hits, b, d, r] = await Promise.all([
+      !srcFilter || srcFilter === 'all' || srcFilter === 's1' ? within(s1Search(q), 4500, []) : Promise.resolve([]),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's2' ? within(s2Search(q), 4500, []) : Promise.resolve([]),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's6' ? within(s6Search(q), 4500, []) : Promise.resolve([]),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's5' ? within(s5Search(q), 4500, []) : Promise.resolve([]),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's4' ? within(s4Search(q), 4500, []) : Promise.resolve([]),
+      !srcFilter || srcFilter === 'all' || srcFilter === 's3' ? within(s3Search(q), 4500, []) : Promise.resolve([]),
+      !srcFilter || srcFilter === 'all' || srcFilter === 'rt' ? within(rtSearch(q), 4500, []) : Promise.resolve([]),
+    ]);
+    const all = mergeItems(interleaveLists(a, s1Hits, s6Hits, s5Hits, b, d, r)).filter((it) => !it.adult);
+    const kq = keyOf(q);
+    const words = kq.split(' ').filter(Boolean);
+    const score = (it: MediaItem) => {
+      const k = keyOf(it.name);
+      return k === kq ? 0 : k.startsWith(kq) ? 1 : words.every((w) => k.includes(w)) ? 2 : 3;
+    };
+    return all.sort((x, y) => score(x) - score(y));
+  });
 }
 
 // ====================================================================================
@@ -2321,7 +2372,9 @@ async function classifyS2Streams(
     subs.forEach((s) => subSet.add(s));
 
     const fmt = inferFormat(url, st.type || st.format);
-    if (fmt === 'HLS' || HLS_RE.test(url)) {
+    const isLikelyDownloadCdn = /fsl-cdn\.[^/]+\/d\//i.test(url) || /\/d\/[^/]+\.[A-Za-z0-9]{3,5}(\?|$)/.test(url);
+    const looksLikeTrueHls = (fmt === 'HLS' || HLS_RE.test(url)) && !isLikelyDownloadCdn;
+    if (looksLikeTrueHls) {
       streamOpts.push({
         id: `s2_st_${se || 0}_${ep || 0}_${i}`,
         src: 's2',
@@ -2337,19 +2390,7 @@ async function classifyS2Streams(
       continue;
     }
 
-    const finalFmt = fmt === 'FILE' ? 'MP4' : fmt;
-    streamOpts.push({
-      id: `s2_mp4_${se || 0}_${ep || 0}_${i}`,
-      src: 's2',
-      serverName: SERVER_NAME_MAP.s2,
-      label: `${quality} (${finalFmt})`,
-      type: 'mp4',
-      quality,
-      language: lang,
-      url,
-      season: se,
-      episode: ep,
-    });
+    const finalFmt = fmt === 'FILE' || fmt === 'HLS' ? (isLikelyDownloadCdn ? 'MKV' : 'MP4') : fmt;
     directCandidates.push({
       idx: i,
       url,
@@ -2366,19 +2407,74 @@ async function classifyS2Streams(
       c,
       check: verify
         ? await verifyDirectDownloadUrl(c.url)
-        : { verified: true, status: 200, contentType: 'video/mp4', sizeLabel: '', note: 'Upstream CDN MP4' },
+        : {
+            verified: true,
+            status: 200,
+            contentType: /fsl-cdn\.[^/]+\/d\//i.test(c.url) ? 'video/x-matroska' : 'video/mp4',
+            sizeLabel: '',
+            note: 'Upstream CDN',
+          },
     }))
   );
 
   for (const { c, check } of verifiedDirects) {
-    if (check.contentType.includes('mpegurl') || check.contentType.includes('text/html') || HLS_RE.test(c.url)) continue;
+    const ctLow = String(check.contentType || '').toLowerCase();
+    const isMatroskaCt = ctLow.includes('matroska') || ctLow.includes('x-mkv');
+    const isDownloadCdnUrl = /fsl-cdn\.[^/]+\/d\//i.test(c.url) || /\/d\/[^/]+\.[A-Za-z0-9]{3,5}(\?|$)/.test(c.url);
+    const isHls = !isMatroskaCt && !isDownloadCdnUrl && (ctLow.includes('mpegurl') || HLS_RE.test(c.url));
+    if (isHls) {
+      streamOpts.push({
+        id: `s2_st_${se || 0}_${ep || 0}_${c.idx}`,
+        src: 's2',
+        serverName: SERVER_NAME_MAP.s2,
+        label: `${c.quality} HLS Stream`,
+        type: 'hls',
+        quality: c.quality,
+        language: c.lang,
+        url: c.url,
+        season: se,
+        episode: ep,
+      });
+      continue;
+    }
+    if (ctLow.includes('text/html')) continue;
+
+    const isMkv =
+      ctLow.includes('matroska') ||
+      ctLow.includes('x-mkv') ||
+      c.fmt === 'MKV' ||
+      /\.mkv(\?|$)/i.test(c.url);
+    const detectedFmt = isMkv
+      ? 'MKV'
+      : ctLow.includes('webm')
+        ? 'WEBM'
+        : ctLow.includes('mp4')
+          ? 'MP4'
+          : c.fmt;
+
+    // Only browser-playable MP4/WEBM go into streamOpts; MKV stays in downloadOptions so players never choke
+    if (!isMkv && !ctLow.includes('avi') && !ctLow.includes('flv') && (check.status === 0 || check.status < 400)) {
+      streamOpts.push({
+        id: `s2_mp4_${se || 0}_${ep || 0}_${c.idx}`,
+        src: 's2',
+        serverName: SERVER_NAME_MAP.s2,
+        label: `${c.quality} (${detectedFmt})`,
+        type: 'mp4',
+        quality: c.quality,
+        language: c.lang,
+        url: c.url,
+        season: se,
+        episode: ep,
+      });
+    }
+
     downloads.push({
       id: `s2_dl_${se || 0}_${ep || 0}_${c.idx}`,
       src: 's2',
       serverName: SERVER_NAME_MAP.s2,
-      label: `${c.quality} ${c.fmt}`,
+      label: `${c.quality} ${detectedFmt}`,
       quality: c.quality,
-      format: c.fmt,
+      format: detectedFmt,
       size: c.size || check.sizeLabel || '',
       language: c.lang,
       dub: item.dub,
@@ -2448,11 +2544,16 @@ async function loadS2SeasonEpisodes(
   const subSet = new Set<string>();
   const resolved = await Promise.all(
     targets.map(async (t) => {
-      let epStreams = t.streams;
-      if (!epStreams.length) {
-        epStreams = await within(s2Qualities(path, t.season, t.episode), 8500, []);
+      const qStreams = await within(s2Qualities(path, t.season, t.episode), onlyEp > 0 ? 13000 : 11000, []);
+      const combined: RawS2Stream[] = [];
+      const seenU = new Set<string>();
+      for (const st of [...(qStreams || []), ...(t.streams || [])]) {
+        const u = String(st?.url || '').trim();
+        if (!u || seenU.has(u)) continue;
+        seenU.add(u);
+        combined.push(st);
       }
-      const classified = await classifyS2Streams(epStreams, item, t.season, t.episode, false);
+      const classified = await classifyS2Streams(combined, item, t.season, t.episode, true);
       classified.subtitles.forEach((s) => subSet.add(s));
       return {
         season: t.season,
@@ -2577,7 +2678,7 @@ async function classifyS5Sources(
     }
   }
 
-  if (playerUrl && isSafePublicUrl(playerUrl, false) && !streams.some((st) => st.type === 'mp4' || st.type === 'hls')) {
+  if (playerUrl && isSafePublicUrl(playerUrl, false) && !streams.some((st) => st.url === unEntity(playerUrl))) {
     streams.push({
       id: `${prefix}_embed`,
       src: 's5',
@@ -2606,7 +2707,7 @@ async function classifyS1Files(
 ): Promise<{ downloads: DownloadOption[]; streams: StreamOption[] }> {
   const downloads: DownloadOption[] = [];
   const streams: StreamOption[] = [];
-  const valid = (files || []).filter((f) => f?.url && isSafePublicUrl(f.url, false)).slice(0, 12);
+  const valid = (files || []).filter((f) => f?.url && isSafePublicUrl(f.url, false)).slice(0, 20);
   const checks = await Promise.all(
     valid.map(async (f) => ({
       f,
@@ -2618,7 +2719,8 @@ async function classifyS1Files(
 
   for (let i = 0; i < checks.length; i++) {
     const { f, check } = checks[i];
-    if (check.contentType.includes('mpegurl') || check.contentType.includes('text/html')) continue;
+    const isRealHtmlPage = check.contentType.includes('text/html') && check.status >= 200 && check.status < 300;
+    if (check.contentType.includes('mpegurl') || isRealHtmlPage || HLS_RE.test(f.url)) continue;
     const fmt = f.format === 'MKV' || f.format === 'WEBM' ? f.format : 'MP4';
     const quality = f.quality || 'HD';
     const lang = f.language || item.lang || '';
@@ -2677,13 +2779,15 @@ async function classifyS6Media(
     if (!u || !isSafePublicUrl(u, false) || seenSt.has(u)) continue;
     seenSt.add(u);
     const sType = HLS_RE.test(u) ? 'hls' : 'embed';
+    const svName = String(sv?.name || '').trim();
+    const resTag = svName.match(/\b(4k|2160p|2k|1440p|1080p|720p|480p|360p|fhd|hd)\b/i)?.[1];
     streams.push({
       id: `${prefix}_st_${i}`,
       src: 's6',
       serverName: SERVER_NAME_MAP.s6,
-      label: sv.name ? `MovieHubBD (${sv.name})` : 'MovieHubBD Web Player',
+      label: svName ? `MovieHubBD (${svName})` : 'MovieHubBD Web Player',
       type: sType,
-      quality: 'HD Embed',
+      quality: resTag ? resTag.toUpperCase().replace(/P$/i, 'p') : sType === 'hls' ? 'Auto' : 'HD Embed',
       language: item.lang,
       url: u,
       season: se,
@@ -2693,7 +2797,7 @@ async function classifyS6Media(
 
   const validDls = (downloadLinks || [])
     .filter((d) => d && !d.is_uploading && d.url && isSafePublicUrl(String(d.url).trim(), false))
-    .slice(0, 8);
+    .slice(0, 12);
 
   const resolvedDls = await Promise.all(
     validDls.map(async (dl) => {
@@ -2713,8 +2817,9 @@ async function classifyS6Media(
     const lang = String(dl.language || item.lang || '').trim();
     const sizeText = String(dl.size || '').trim();
     const sizeClean = sizeText.replace(/\s*-\s*(MKV|MP4|WEBM)\s*$/i, '').trim();
+    const isRealHtmlPage = Boolean(check && check.contentType.includes('text/html') && check.status >= 200 && check.status < 300);
 
-    if (inst.directUrl && check && !check.contentType.includes('mpegurl') && !check.contentType.includes('text/html')) {
+    if (inst.directUrl && check && !check.contentType.includes('mpegurl') && !isRealHtmlPage && !HLS_RE.test(inst.directUrl)) {
       if (seenDl.has(inst.directUrl)) continue;
       seenDl.add(inst.directUrl);
       const fmt = inferFormat(inst.directUrl, `${sizeText} ${quality} ${check.contentType}`);
@@ -2731,8 +2836,8 @@ async function classifyS6Media(
         dub: item.dub,
         subtitles: [],
         url: inst.directUrl,
-        verified: check.verified,
-        verifyNote: check.note,
+        verified: check.verified || !isRealHtmlPage,
+        verifyNote: check.verified ? check.note : 'Direct Instant CDN',
         season: se,
         episode: ep,
       });
@@ -2863,8 +2968,77 @@ function persistSourceAndDownloads(payload: UniversalMediaPayload): void {
 }
 
 function parseResNumber(q: string): number {
-  const m = String(q || '').match(/\d{3,4}/);
+  const s = String(q || '').toLowerCase();
+  if (/4k|2160|uhd/.test(s)) return 2160;
+  if (/2k|1440|qhd/.test(s)) return 1440;
+  if (/\b1080\b|fhd/.test(s)) return 1080;
+  if (/\b720\b/.test(s)) return 720;
+  if (/\bhd\b/.test(s) && !/embed/.test(s)) return 710;
+  if (/auto/.test(s)) return 650;
+  if (/embed/.test(s)) return 500;
+  if (/\b480\b|\bsd\b/.test(s)) return 480;
+  if (/\b360\b/.test(s)) return 360;
+  if (/\b240\b/.test(s)) return 240;
+  const m = s.match(/\d{3,4}/);
   return m ? parseInt(m[0], 10) : 0;
+}
+
+function langPriority(lang?: string): number {
+  const l = String(lang || '').toLowerCase();
+  if (/bangla|bengali/.test(l)) return 0;
+  if (/dual/.test(l)) return 1;
+  if (/hindi/.test(l)) return 2;
+  if (/original|english/.test(l)) return 3;
+  if (l) return 4;
+  return 5;
+}
+
+function dedupeAndSortDownloads(list: DownloadOption[]): DownloadOption[] {
+  const seen = new Set<string>();
+  const out: DownloadOption[] = [];
+  for (const d of list || []) {
+    if (!d?.url) continue;
+    const key = `${d.src}|${d.url}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(d);
+  }
+  const tierScore = (d: DownloadOption) => (d.format === 'PAGE' ? 2 : d.verified ? 0 : 1);
+  const fmtScore = (fmt: string) => (fmt === 'MP4' ? 0 : fmt === 'MKV' ? 1 : fmt === 'WEBM' ? 2 : fmt === 'FILE' ? 3 : 4);
+  return out.sort((a, b) => {
+    const tDiff = tierScore(a) - tierScore(b);
+    if (tDiff !== 0) return tDiff;
+    const rDiff = parseResNumber(b.quality) - parseResNumber(a.quality);
+    if (rDiff !== 0) return rDiff;
+    const fDiff = fmtScore(a.format) - fmtScore(b.format);
+    if (fDiff !== 0) return fDiff;
+    const lDiff = langPriority(a.language) - langPriority(b.language);
+    if (lDiff !== 0) return lDiff;
+    return (b.size ? 1 : 0) - (a.size ? 1 : 0);
+  });
+}
+
+function dedupeAndSortStreams(list: StreamOption[]): StreamOption[] {
+  const seen = new Set<string>();
+  const out: StreamOption[] = [];
+  for (const s of list || []) {
+    if (!s?.url) continue;
+    const key = `${s.src}|${s.url}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(s);
+  }
+  const tierScore = (s: StreamOption) => (s.type === 'mp4' || s.type === 'hls' ? 0 : s.type === 'embed' ? 1 : 2);
+  const typeScore = (s: StreamOption) => (s.type === 'mp4' ? 0 : s.type === 'hls' ? 1 : s.type === 'embed' ? 2 : 3);
+  return out.sort((a, b) => {
+    const tDiff = tierScore(a) - tierScore(b);
+    if (tDiff !== 0) return tDiff;
+    const rDiff = parseResNumber(b.quality) - parseResNumber(a.quality);
+    if (rDiff !== 0) return rDiff;
+    const tyDiff = typeScore(a) - typeScore(b);
+    if (tyDiff !== 0) return tyDiff;
+    return langPriority(a.language) - langPriority(b.language);
+  });
 }
 
 function mergeEpisodeGroup(epMap: Map<string, EpisodeGroup>, entry: EpisodeGroup): void {
@@ -2886,22 +3060,10 @@ function mergeEpisodeGroup(epMap: Map<string, EpisodeGroup>, entry: EpisodeGroup
     target.title = entry.title;
   }
 
-  for (const dl of entry.downloads || []) {
-    if (!dl.url || target.downloads.some((x) => x.src === dl.src && x.url === dl.url)) continue;
-    target.downloads.push(dl);
-  }
-  for (const st of entry.streams || []) {
-    if (!st.url || target.streams.some((x) => x.src === st.src && x.url === st.url)) continue;
-    target.streams.push(st);
-  }
-
-  target.downloads.sort((a, b) => {
-    const score = (d: DownloadOption) => (d.format === 'PAGE' ? 2 : d.verified ? 0 : 1);
-    const diff = score(a) - score(b);
-    if (diff !== 0) return diff;
-    return parseResNumber(b.quality) - parseResNumber(a.quality);
-  });
-  target.streams.sort((a, b) => parseResNumber(b.quality) - parseResNumber(a.quality));
+  target.downloads = dedupeAndSortDownloads([...target.downloads, ...(entry.downloads || [])]);
+  target.streams = dedupeAndSortStreams([...target.streams, ...(entry.streams || [])]);
+  target.bestDownload = target.downloads[0] || null;
+  target.bestStream = target.streams[0] || null;
 }
 
 export async function resolveUniversalMedia(params: {
@@ -2937,7 +3099,10 @@ export async function resolveUniversalMedia(params: {
 
   // 1. Load primary source details
   if (src === 's2') {
-    const d = await within(s2Detail(id), 18000, null);
+    const [d] = await Promise.all([
+      within(s2Detail(id), 18000, null),
+      !id.startsWith('/series/') ? within(s2Qualities(id, 0, 0), 14000, []) : Promise.resolve([]),
+    ]);
     if (!d) {
       primaryFailed = true;
       failoverReason = isOff('s2') ? 'Cinedor 2 is switched off' : 'Cinedor 2 did not respond';
@@ -2947,16 +3112,21 @@ export async function resolveUniversalMedia(params: {
       if (primaryItem) {
         synopsis = d.synopsis || '';
         const rawEps = (d.episodes || []).filter((e) => e && Number(e.episode) > 0);
-        if (!rawEps.length || (d.streams || []).length > 0) {
-          const top = rawEps.length
-            ? await classifyS2Streams(d.streams || [], primaryItem, undefined, undefined, true)
-            : await loadS2MovieStreams(id, d.streams || [], primaryItem);
+        const isS2Movie =
+          id.startsWith('/movie/') ||
+          (rawEps.length === 1 && /^movie$/i.test(String(rawEps[0]?.title || '').trim()));
+        if (isS2Movie || !rawEps.length || (d.streams || []).length > 0) {
+          const mergedTopRaw = isS2Movie ? [...(d.streams || []), ...(rawEps[0]?.streams || [])] : d.streams || [];
+          const top =
+            !isS2Movie && rawEps.length
+              ? await classifyS2Streams(mergedTopRaw, primaryItem, undefined, undefined, true)
+              : await loadS2MovieStreams(id, mergedTopRaw, primaryItem);
           downloadOptions.push(...top.downloads);
           streamOptions.push(...top.streams);
           top.subtitles.forEach((s) => subtitleSet.add(s));
         }
 
-        if (rawEps.length) {
+        if (!isS2Movie && rawEps.length) {
           const s2Eps = await loadS2SeasonEpisodes(id, rawEps, primaryItem, wantedSeHint);
           s2Eps.subtitles.forEach((s) => subtitleSet.add(s));
           for (const [se, cnt] of s2Eps.seasonCounts) {
@@ -3336,10 +3506,27 @@ export async function resolveUniversalMedia(params: {
     return { ok: false, error: failoverReason || 'Media item could not be resolved from source' };
   }
 
+  // If primary returned an empty shell (e.g., stale slug like /movie/borbaad-2025), allow twin discovery on the same server
+  if (!downloadOptions.length && !streamOptions.length && !episodeMap.size) {
+    primaryFailed = true;
+    const isJunkTitle = /continue to your link|movielinkbd|just a moment|not found|404/i.test(
+      `${primaryItem.title} ${primaryItem.name}`
+    );
+    if (isJunkTitle && params.name) {
+      primaryItem = {
+        ...primaryItem,
+        title: params.name + (params.year ? ` (${params.year})` : ''),
+        name: cleanName(params.name) || params.name,
+        poster: '',
+      };
+    }
+  }
+
   // 2. Discover authorized twins / healthy alternatives in parallel
   const twins = await twinsFor(primaryItem);
   await Promise.all(
     twins.map(async (twin) => {
+      if (twin.src === src && twin.id === id && !primaryFailed) return;
       if (twin.src === src && !primaryFailed) return;
       const t0 = Date.now();
       if (twin.src === 's1') {
@@ -3388,21 +3575,29 @@ export async function resolveUniversalMedia(params: {
           });
         }
       } else if (twin.src === 's2') {
-        const d = await within(s2Detail(twin.id), 12000, null);
+        const [d] = await Promise.all([
+          within(s2Detail(twin.id), 13000, null),
+          !twin.id.startsWith('/series/') ? within(s2Qualities(twin.id, 0, 0), 12000, []) : Promise.resolve([]),
+        ]);
         if (d) {
           const s2It = fromS2({ title: d.title, path: twin.id, poster: d.poster });
           if (!primaryItem!.poster && s2It.poster) primaryItem!.poster = s2It.poster;
           if (!synopsis && d.synopsis) synopsis = d.synopsis;
           const rawEps = (d.episodes || []).filter((e) => e && Number(e.episode) > 0);
-          if (!rawEps.length || (d.streams || []).length > 0) {
-            const classified = rawEps.length
-              ? await classifyS2Streams(d.streams || [], s2It, undefined, undefined, true)
-              : await loadS2MovieStreams(twin.id, d.streams || [], s2It);
+          const isS2Movie =
+            twin.id.startsWith('/movie/') ||
+            (rawEps.length === 1 && /^movie$/i.test(String(rawEps[0]?.title || '').trim()));
+          if (isS2Movie || !rawEps.length || (d.streams || []).length > 0) {
+            const mergedTopRaw = isS2Movie ? [...(d.streams || []), ...(rawEps[0]?.streams || [])] : d.streams || [];
+            const classified =
+              !isS2Movie && rawEps.length
+                ? await classifyS2Streams(mergedTopRaw, s2It, undefined, undefined, true)
+                : await loadS2MovieStreams(twin.id, mergedTopRaw, s2It);
             downloadOptions.push(...classified.downloads);
             streamOptions.push(...classified.streams);
             classified.subtitles.forEach((s) => subtitleSet.add(s));
           }
-          if (rawEps.length) {
+          if (!isS2Movie && rawEps.length) {
             const twinSe = seasonWanted(primaryItem!) || 1;
             const s2Eps = await loadS2SeasonEpisodes(twin.id, rawEps, s2It, twinSe);
             s2Eps.subtitles.forEach((s) => subtitleSet.add(s));
@@ -3537,6 +3732,16 @@ export async function resolveUniversalMedia(params: {
           const classified = await classifyS5Sources(d.sources, d.item, d.playerUrl, 's5_twin');
           downloadOptions.push(...classified.downloads);
           streamOptions.push(...classified.streams);
+          if (d.episodes.length) {
+            seasonMap.set(1, Math.max(seasonMap.get(1) || 0, d.episodes.length));
+            const s5Eps = await Promise.all(
+              d.episodes.slice(0, 6).map(async (ep) => {
+                const cEp = await classifyS5Sources(ep.sources, d.item, ep.playerUrl, `s5_twin_ep_${ep.episode}`, 1, ep.episode);
+                return { season: 1, episode: ep.episode, title: ep.title, streams: cEp.streams, downloads: cEp.downloads };
+              })
+            );
+            for (const g of s5Eps) if (g.downloads.length || g.streams.length) mergeEpisodeGroup(episodeMap, g);
+          }
           alternatives.push({
             src: 's5',
             serverName: SERVER_NAME_MAP.s5,
@@ -3558,6 +3763,22 @@ export async function resolveUniversalMedia(params: {
           const classified = await classifyS6Media(d.servers || [], d.downloadLinks || [], s6It, 's6_twin');
           downloadOptions.push(...classified.downloads);
           streamOptions.push(...classified.streams);
+          for (const se of d.seasons || []) {
+            const seNum = Number(se.seasonNumber) || 1;
+            seasonMap.set(seNum, Math.max(seasonMap.get(seNum) || 0, (se.episodes || []).length));
+          }
+          const s6Se = (d.seasons || []).find((s) => (Number(s.seasonNumber) || 1) === wantedSeHint) || (d.seasons || [])[0];
+          if (s6Se) {
+            const seNum = Number(s6Se.seasonNumber) || 1;
+            const s6Eps = await Promise.all(
+              (s6Se.episodes || []).slice(0, 6).map(async (ep) => {
+                const epNum = Number(ep.episodeNumber) || 1;
+                const cEp = await classifyS6Media(ep.servers || [], ep.downloadLinks || [], s6It, `s6_twin_ep_${seNum}_${epNum}`, seNum, epNum);
+                return { season: seNum, episode: epNum, title: ep.title || `Episode ${epNum}`, streams: cEp.streams, downloads: cEp.downloads };
+              })
+            );
+            for (const g of s6Eps) if (g.downloads.length || g.streams.length) mergeEpisodeGroup(episodeMap, g);
+          }
           alternatives.push({
             src: 's6',
             serverName: SERVER_NAME_MAP.s6,
@@ -3620,22 +3841,18 @@ export async function resolveUniversalMedia(params: {
     downloadOptions.push(...s4PageDownloads);
   }
 
-  // Always place verified direct video downloads ahead of any remaining mirror PAGE options
-  downloadOptions.sort((a, b) => {
-    const score = (d: DownloadOption) => (d.format === 'PAGE' ? 2 : d.verified ? 0 : 1);
-    const diff = score(a) - score(b);
-    if (diff !== 0) return diff;
-    return parseResNumber(b.quality) - parseResNumber(a.quality);
-  });
+  // Deduplicate and rank all download & stream options automatically by best quality
+  const rankedDownloads = dedupeAndSortDownloads(downloadOptions);
+  const rankedStreams = dedupeAndSortStreams(streamOptions);
 
   // Sync hasDownloads / hasStreams badges across all alternatives (including episode files)
   for (const alt of alternatives) {
     alt.hasDownloads =
-      downloadOptions.some((d) => d.src === alt.src) ||
+      rankedDownloads.some((d) => d.src === alt.src) ||
       episodes.some((e) => e.downloads.some((d) => d.src === alt.src));
     alt.hasStreams =
       alt.hasStreams ||
-      streamOptions.some((s) => s.src === alt.src) ||
+      rankedStreams.some((s) => s.src === alt.src) ||
       episodes.some((e) => e.streams.some((s) => s.src === alt.src));
     if (alt.src === 's4' && (alt.hasDownloads || alt.hasStreams)) {
       alt.status = 'online';
@@ -3644,10 +3861,10 @@ export async function resolveUniversalMedia(params: {
 
   // Include primary in alternatives list
   const primaryHasDownloads =
-    downloadOptions.some((d) => d.src === src) ||
+    rankedDownloads.some((d) => d.src === src) ||
     episodes.some((e) => e.downloads.some((d) => d.src === src));
   const primaryHasStreams =
-    streamOptions.some((s) => s.src === src) ||
+    rankedStreams.some((s) => s.src === src) ||
     episodes.some((e) => e.streams.some((s) => s.src === src));
   alternatives.unshift({
     src,
@@ -3676,14 +3893,14 @@ export async function resolveUniversalMedia(params: {
     });
   }
 
-  const allDls = [...downloadOptions, ...episodes.flatMap((e) => e.downloads)];
-  const allSts = [...streamOptions, ...episodes.flatMap((e) => e.streams)];
+  const allDls = [...rankedDownloads, ...episodes.flatMap((e) => e.downloads)];
+  const allSts = [...rankedStreams, ...episodes.flatMap((e) => e.streams)];
 
-  // Deduplicate qualities and languages strictly from real collected options
+  // Deduplicate qualities from highest to lowest and languages strictly from real collected options
   const qualities = [...new Set([
     ...allDls.map((d) => d.quality),
     ...allSts.map((s) => s.quality),
-  ].filter(Boolean))];
+  ].filter(Boolean))].sort((a, b) => parseResNumber(b) - parseResNumber(a));
 
   const languages = [...new Set([
     primaryItem.lang,
@@ -3698,6 +3915,20 @@ export async function resolveUniversalMedia(params: {
       : 'Dubbed / Dual Audio'
     : '';
 
+  const topDl = rankedDownloads[0] || null;
+  const epDl = episodes[0]?.bestDownload || episodes[0]?.downloads?.[0] || null;
+  const bestDownload =
+    topDl && epDl
+      ? dedupeAndSortDownloads([topDl, epDl])[0] || topDl
+      : topDl || epDl;
+
+  const topSt = rankedStreams[0] || null;
+  const epSt = episodes[0]?.bestStream || episodes[0]?.streams?.[0] || null;
+  const bestStream =
+    topSt && epSt
+      ? dedupeAndSortStreams([topSt, epSt])[0] || topSt
+      : topSt || epSt;
+
   const payload: UniversalMediaPayload = {
     ok: true,
     primarySrc: src,
@@ -3710,8 +3941,10 @@ export async function resolveUniversalMedia(params: {
     languages,
     subtitles: [...subtitleSet],
     dubInfo,
-    downloadOptions,
-    streamOptions,
+    bestDownload,
+    bestStream,
+    downloadOptions: rankedDownloads,
+    streamOptions: rankedStreams,
     episodes,
     seasons: seasons.length > 0 ? seasons : undefined,
     alternatives,
@@ -3740,11 +3973,12 @@ export async function resolveUniversalEpisode(params: {
   }
 
   const baseName = params.name || cleanName(id.replace(/-[A-Za-z0-9]{8,}$/, '').replace(/[-_]+/g, ' ').trim());
+  const seasonHint = se > 1 && baseName && !/\b(s|season)\s*0?\d+\b/i.test(baseName) ? ` S${String(se).padStart(2, '0')}` : '';
   const seedItem: MediaItem = {
     src,
     id,
     path: id,
-    title: baseName || id,
+    title: `${baseName || id}${seasonHint}`,
     name: cleanName(baseName || id) || baseName || id,
     year: params.year || '',
     poster: '',
@@ -4115,5 +4349,26 @@ export function recordApiUsage(kid: string, route: string, q: string, status: nu
     ).run(dayOf(now), kid || '-', status >= 400 ? 1 : 0);
   } catch {
     // non-blocking
+  }
+}
+
+let prewarmRunning = false;
+export async function prewarmEngineCaches(): Promise<{ homeItems: MediaItem[] }> {
+  if (prewarmRunning) return { homeItems: [] };
+  prewarmRunning = true;
+  try {
+    const home = await getHomeCatalog().catch(() => null);
+    const homeItems = (home?.sections?.[0]?.items || []) as MediaItem[];
+    // Warm popular category tabs in parallel so clicking any tab is instant
+    await Promise.allSettled([
+      getCategoryCatalog('movies', 1),
+      getCategoryCatalog('series', 1),
+      getCategoryCatalog('anime', 1),
+      getCategoryCatalog('bangla', 1),
+      getCategoryCatalog('hindi', 1),
+    ]);
+    return { homeItems };
+  } finally {
+    prewarmRunning = false;
   }
 }

@@ -83,6 +83,11 @@ export default {
       return res;
     }
 
+    // Standalone Branded CINEDOR Player (/watch)
+    if (route === "/watch" && request.method === "GET") {
+      return renderWatchPlayerPage(url);
+    }
+
     const r = await serve(request, url, route, ctx);
     if (DB && route !== "/health" && route !== "/" && (request.method === "GET" || request.method === "POST")) {
       ctx.waitUntil(logRequest(r.who, route, url, r.res.status, Date.now() - t0, request).catch(() => {}));
@@ -98,6 +103,19 @@ async function serve(request, url, route, ctx) {
 
   if (request.method === "OPTIONS") return out(new Response(null, { status: 204, headers: cors0 }));
   if (route === "/health" || route === "/") return out(json({ ok: true, name: "Cinedor API", version: VERSION }, 200, cors0));
+  const workerCfgQuick = getWorkerRemoteConfig(url.origin);
+  if ((route === "/config" || route === "/u/config" || (workerCfgQuick.customConfigPath && route === workerCfgQuick.customConfigPath)) && request.method === "GET") {
+    const fresh = url.searchParams.get("fresh") === "1";
+    return out(
+      json(workerCfgQuick, 200, {
+        ...cors0,
+        "Cache-Control": fresh ? "no-store" : "public, max-age=60, stale-while-revalidate=300",
+      })
+    );
+  }
+  if ((route === "/stream" || route === "/u/stream") && (request.method === "GET" || request.method === "HEAD")) {
+    return out(await handleStreamProxy(request, url, cors0));
+  }
   if (SET.api_off === "1") return out(json({ ok: false, error: "The API is paused" }, 503, cors0));
 
   const who = await checkKey(request.headers.get("X-Api-Key") || "", origin);
@@ -135,24 +153,39 @@ async function serve(request, url, route, ctx) {
     const handler = ROUTES[route];
     if (!handler) return out(json({ ok: false, error: "Unknown route" }, 404, cors), who);
 
-    const ttl = TTL[route] || 0;
+    const isLockRoute = route === "/u/resolve" || route === "/u/episode";
+    const ttl = TTL[route] || (isLockRoute ? 300 : 0);
     const cacheKey = new Request("https://cache.cinedor-api/v" + (SET.ver || "0") + route + "?" + sortedQuery(url), { method: "GET" });
-    if (ttl) {
+    const fresh = url.searchParams.get("fresh") === "1";
+    let body = null;
+    if (ttl && !fresh) {
       const hit = await caches.default.match(cacheKey);
       if (hit) {
-        const r = new Response(hit.body, hit);
-        for (const [k, v] of Object.entries(cors)) r.headers.set(k, v);
-        return out(r, who);
+        if (!isLockRoute) {
+          const r = new Response(hit.body, hit);
+          for (const [k, v] of Object.entries(cors)) r.headers.set(k, v);
+          r.headers.set("Cache-Control", `public, max-age=120, s-maxage=${ttl}, stale-while-revalidate=1800`);
+          return out(r, who);
+        }
+        try { body = await hit.json(); } catch { body = null; }
       }
     }
-    const body = await handler(url.searchParams, ctx);
-    const res = json(body, 200, { ...cors, "Cache-Control": "private, max-age=" + Math.min(ttl, 300) });
-    if (ttl && body && body.ok !== false) {
-      const keep = new Response(JSON.stringify(body), {
-        headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=" + ttl },
-      });
-      ctx.waitUntil(caches.default.put(cacheKey, keep));
+    if (!body) {
+      body = await handler(url.searchParams, ctx);
+      if (ttl && body && body.ok !== false) {
+        const keep = new Response(JSON.stringify(body), {
+          headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": `public, max-age=${ttl}, stale-while-revalidate=1800` },
+        });
+        ctx.waitUntil(caches.default.put(cacheKey, keep));
+      }
     }
+    const outBody = isLockRoute && body && body.ok
+      ? await applyWorkerPlayerLock(body, url.origin, route === "/u/episode" ? url.searchParams : null)
+      : body;
+    const cacheHeader = isLockRoute
+      ? "private, max-age=90, stale-while-revalidate=600"
+      : `public, max-age=${Math.min(ttl || 60, 120)}, s-maxage=${ttl || 60}, stale-while-revalidate=1800`;
+    const res = json(outBody, 200, { ...cors, "Cache-Control": cacheHeader });
     return out(res, who);
   } catch (e) {
     return out(json({ ok: false, error: "Server error" }, 500, cors), who);
@@ -632,7 +665,11 @@ const s2Home = () => off("s2") ? Promise.resolve([]) : cached("s2home", 15, asyn
 const s2List = async (page = 1) => off("s2") ? { items: [], maxPage: 0 } : (await cached("s2list" + page, 15, async () => { const j = await getJson(E.S2_URL + "/list?page=" + page); return j ? { items: (j.items || []).map(fromS2), maxPage: j.maxPage || 0 } : null; })) || { items: [], maxPage: 0 };
 const s2Search = (q) => off("s2") ? Promise.resolve([]) : cached("s2q" + q, 10, async () => ((await getJson(E.S2_URL + "/search?q=" + enc(q))) || {}).items?.map(fromS2) || []);
 const s2Detail = (path) => off("s2") ? Promise.resolve(null) : cached("s2d" + path, 20, () => getJson(E.S2_URL + "/detail?path=" + enc(path), 18000));
-const s2Qualities = async (path, se, ep) => off("s2") ? [] : (((await getJson(E.S2_URL + "/qualities?path=" + enc(path) + (ep ? "&season=" + se + "&ep=" + ep : ""), 15000)) || {}).streams || []);
+const s2Qualities = async (path, se, ep) => {
+  if (off("s2")) return [];
+  const res = await cached("s2q_" + path + "_" + (se || 0) + "_" + (ep || 0), 10, async () => ((await getJson(E.S2_URL + "/qualities?path=" + enc(path) + (ep ? "&season=" + se + "&ep=" + ep : ""), 15000)) || {}).streams || []);
+  return res || [];
+};
 
 function fromS4(x) {
   const t = x.title || "";
@@ -804,25 +841,30 @@ async function s1Detail(rawId, targetSeason = 0, targetEp = 0) {
     const origDub = audioDubs.find((x) => x.original) || audioDubs.find((x) => x.detailPath === dp);
     const origLang = normalizeMbLang((origDub && origDub.lanName) || item.lang || "");
     const altDubs = audioDubs.filter((x) => !x.original && x.detailPath !== dp);
-    const prefDub = altDubs.find((x) => /bangla|bengali/i.test(String(x.lanName || ""))) || altDubs.find((x) => /hindi/i.test(String(x.lanName || ""))) || altDubs[0] || null;
-    const prefDubLang = prefDub ? normalizeMbLang(prefDub.lanName || "") || "Dub" : "";
+    const banglaDub = altDubs.find((x) => /bangla|bengali/i.test(String(x.lanName || "")));
+    const hindiDub = altDubs.find((x) => /hindi/i.test(String(x.lanName || "")) && (!banglaDub || x.detailPath !== banglaDub.detailPath));
+    const selectedDubs = [];
+    if (banglaDub) selectedDubs.push(banglaDub);
+    if (hindiDub) selectedDubs.push(hindiDub);
+    if (!selectedDubs.length && altDubs[0]) selectedDubs.push(altDubs[0]);
+
     const dubLanguages = [...new Set([origLang, ...audioDubs.map((x) => normalizeMbLang(x.lanName || ""))].filter(Boolean))];
-    if (prefDub) item.dub = true;
+    if (selectedDubs.length) item.dub = true;
     if (!item.lang && origLang) item.lang = origLang;
 
     const fetchCombined = async (seNum, epNum) => {
-      const [oRes, dRes] = await Promise.all([
+      const [oRes, ...dResults] = await Promise.all([
         mbEpisodeFiles(sid, dp, seNum, epNum, origLang || item.lang || "", false),
-        prefDub ? mbEpisodeFiles(prefDub.subjectId, prefDub.detailPath, seNum, epNum, prefDubLang, true) : Promise.resolve({ files: [], subtitles: [] }),
+        ...selectedDubs.map((dub) => mbEpisodeFiles(dub.subjectId, dub.detailPath, seNum, epNum, normalizeMbLang(dub.lanName || "") || "Dub", true)),
       ]);
       const seen = new Set(), files = [];
-      for (const f of [...dRes.files, ...oRes.files]) {
+      for (const f of [...dResults.flatMap((r) => r.files), ...oRes.files]) {
         if (!f.url || seen.has(f.url)) continue;
         seen.add(f.url);
         files.push(f);
       }
-      files.sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0));
-      return { files, subtitles: [...new Set([...oRes.subtitles, ...dRes.subtitles])] };
+      files.sort((a, b) => parseResNum(b.quality) - parseResNum(a.quality));
+      return { files, subtitles: [...new Set([...oRes.subtitles, ...dResults.flatMap((r) => r.subtitles)])] };
     };
 
     if (!isSeries) {
@@ -1088,7 +1130,66 @@ async function rtPost(slug) {
   });
 }
 
-function parseResNum(q) { const m = String(q || "").match(/\d{3,4}/); return m ? parseInt(m[0], 10) : 0; }
+function parseResNum(q) {
+  const s = String(q || "").toLowerCase();
+  if (/4k|2160|uhd/.test(s)) return 2160;
+  if (/2k|1440|qhd/.test(s)) return 1440;
+  if (/\b1080\b|fhd/.test(s)) return 1080;
+  if (/\b720\b/.test(s)) return 720;
+  if (/\bhd\b/.test(s) && !/embed/.test(s)) return 710;
+  if (/auto/.test(s)) return 650;
+  if (/embed/.test(s)) return 500;
+  if (/\b480\b|\bsd\b/.test(s)) return 480;
+  if (/\b360\b/.test(s)) return 360;
+  if (/\b240\b/.test(s)) return 240;
+  const m = s.match(/\d{3,4}/);
+  return m ? parseInt(m[0], 10) : 0;
+}
+function langPrio(lang) {
+  const l = String(lang || "").toLowerCase();
+  if (/bangla|bengali/.test(l)) return 0;
+  if (/dual/.test(l)) return 1;
+  if (/hindi/.test(l)) return 2;
+  if (/original|english/.test(l)) return 3;
+  return l ? 4 : 5;
+}
+function dedupeAndSortDownloads(list) {
+  const seen = new Set(), out = [];
+  for (const d of list || []) {
+    if (!d || !d.url) continue;
+    const key = d.src + "|" + d.url;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(d);
+  }
+  const tier = (d) => (d.format === "PAGE" ? 2 : d.verified === false ? 1 : 0);
+  const fmtRank = (f) => (f === "MP4" ? 0 : f === "MKV" ? 1 : f === "WEBM" ? 2 : f === "FILE" ? 3 : 4);
+  return out.sort((a, b) =>
+    (tier(a) - tier(b)) ||
+    (parseResNum(b.quality) - parseResNum(a.quality)) ||
+    (fmtRank(a.format) - fmtRank(b.format)) ||
+    (langPrio(a.language) - langPrio(b.language)) ||
+    ((b.size ? 1 : 0) - (a.size ? 1 : 0))
+  );
+}
+function dedupeAndSortStreams(list) {
+  const seen = new Set(), out = [];
+  for (const s of list || []) {
+    if (!s || !s.url) continue;
+    const key = s.src + "|" + s.url;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(s);
+  }
+  const tier = (s) => (s.type === "mp4" || s.type === "hls" ? 0 : s.type === "embed" ? 1 : 2);
+  const tyRank = (s) => (s.type === "mp4" ? 0 : s.type === "hls" ? 1 : s.type === "embed" ? 2 : 3);
+  return out.sort((a, b) =>
+    (tier(a) - tier(b)) ||
+    (parseResNum(b.quality) - parseResNum(a.quality)) ||
+    (tyRank(a) - tyRank(b)) ||
+    (langPrio(a.language) - langPrio(b.language))
+  );
+}
 function mergeEpGroup(epMap, entry) {
   const se = Number(entry.season) || 1, ep = Number(entry.episode) || 1, key = se + ":" + ep;
   let target = epMap.get(key);
@@ -1096,14 +1197,10 @@ function mergeEpGroup(epMap, entry) {
     target = { season: se, episode: ep, title: entry.title || ("Episode " + ep), streams: [], downloads: [] };
     epMap.set(key, target);
   }
-  for (const dl of entry.downloads || []) {
-    if (dl.url && !target.downloads.some((x) => x.src === dl.src && x.url === dl.url)) target.downloads.push(dl);
-  }
-  for (const st of entry.streams || []) {
-    if (st.url && !target.streams.some((x) => x.src === st.src && x.url === st.url)) target.streams.push(st);
-  }
-  target.downloads.sort((a, b) => (a.format === "PAGE" ? 1 : 0) - (b.format === "PAGE" ? 1 : 0) || parseResNum(b.quality) - parseResNum(a.quality));
-  target.streams.sort((a, b) => parseResNum(b.quality) - parseResNum(a.quality));
+  target.downloads = dedupeAndSortDownloads([...target.downloads, ...(entry.downloads || [])]);
+  target.streams = dedupeAndSortStreams([...target.streams, ...(entry.streams || [])]);
+  target.bestDownload = target.downloads[0] || null;
+  target.bestStream = target.streams[0] || null;
 }
 
 function addS2StreamList(list, downloadOptions, streamOptions, se, ep, itemLang = "") {
@@ -1114,11 +1211,16 @@ function addS2StreamList(list, downloadOptions, streamOptions, se, ep, itemLang 
     seen.add(u);
     const q = st.quality || st.label || "HD";
     const lang = st.lang || st.language || itemLang || "";
-    if (/\.m3u8(\?|$)/i.test(u)) {
+    const isDownloadCdn = /fsl-cdn\.[^/]+\/d\//i.test(u) || /\/d\/[^/]+\.[A-Za-z0-9]{3,5}(\?|$)/.test(u);
+    const isMkv = /\.mkv(\?|$)/i.test(u) || /\bmkv\b|matroska/i.test(String(st.type || st.format || "")) || isDownloadCdn;
+    if (/\.m3u8(\?|$)/i.test(u) && !isDownloadCdn) {
       streamOptions.push({ id: `s2_st_${se || 0}_${ep || 0}_${streamOptions.length}`, src: "s2", serverName: SERVER_NAMES.s2, label: q + " HLS Stream", type: "hls", quality: q, language: lang, url: u, season: se, episode: ep });
     } else {
-      streamOptions.push({ id: `s2_mp4_${se || 0}_${ep || 0}_${streamOptions.length}`, src: "s2", serverName: SERVER_NAMES.s2, label: q + " (MP4)", type: "mp4", quality: q, language: lang, url: u, season: se, episode: ep });
-      downloadOptions.push({ id: `s2_dl_${se || 0}_${ep || 0}_${downloadOptions.length}`, src: "s2", serverName: SERVER_NAMES.s2, label: q + " MP4", quality: q, format: "MP4", size: st.size || "", language: lang, url: u, verified: true, season: se, episode: ep });
+      if (!isMkv) {
+        streamOptions.push({ id: `s2_mp4_${se || 0}_${ep || 0}_${streamOptions.length}`, src: "s2", serverName: SERVER_NAMES.s2, label: q + " (MP4)", type: "mp4", quality: q, language: lang, url: u, season: se, episode: ep });
+      }
+      const fmt = isMkv ? "MKV" : "MP4";
+      downloadOptions.push({ id: `s2_dl_${se || 0}_${ep || 0}_${downloadOptions.length}`, src: "s2", serverName: SERVER_NAMES.s2, label: `${q} ${fmt}`, quality: q, format: fmt, size: st.size || "", language: lang, url: u, verified: true, season: se, episode: ep });
     }
   }
 }
@@ -1126,11 +1228,13 @@ function addS2StreamList(list, downloadOptions, streamOptions, se, ep, itemLang 
 async function resolveS2Worker(s2Path, d, epMap, seasonMap, downloadOptions, streamOptions, wantedSe = 1, onlyEp = 0) {
   const s2It = fromS2({ title: d.title, path: s2Path, poster: d.poster });
   const rawEps = (d.episodes || []).filter((e) => e && Number(e.episode) > 0);
-  if (!rawEps.length || (d.streams || []).length > 0) {
-    const qStreams = rawEps.length ? [] : await within(s2Qualities(s2Path, 0, 0), 8000, []);
-    addS2StreamList([...(qStreams || []), ...(d.streams || [])], downloadOptions, streamOptions, undefined, undefined, s2It.lang);
+  const isS2Movie = s2Path.startsWith("/movie/") || (rawEps.length === 1 && /^movie$/i.test(String((rawEps[0] && rawEps[0].title) || "").trim()));
+  if (isS2Movie || !rawEps.length || (d.streams || []).length > 0) {
+    const qStreams = (isS2Movie || !rawEps.length) ? await within(s2Qualities(s2Path, 0, 0), 13000, []) : [];
+    const mergedTop = isS2Movie ? [...(qStreams || []), ...(d.streams || []), ...((rawEps[0] && rawEps[0].streams) || [])] : [...(qStreams || []), ...(d.streams || [])];
+    addS2StreamList(mergedTop, downloadOptions, streamOptions, undefined, undefined, s2It.lang);
   }
-  if (rawEps.length) {
+  if (!isS2Movie && rawEps.length) {
     for (const e of rawEps) {
       const se = Number(e.season) || 1;
       seasonMap.set(se, (seasonMap.get(se) || 0) + 1);
@@ -1141,10 +1245,17 @@ async function resolveS2Worker(s2Path, d, epMap, seasonMap, downloadOptions, str
     const targets = picked.length > 0 ? picked : (onlyEp > 0 ? [{ season: wantedSe, episode: onlyEp, title: "Episode " + onlyEp, streams: [] }] : []);
     await Promise.all(targets.map(async (ep) => {
       const seNum = Number(ep.season) || wantedSe, epNum = Number(ep.episode) || onlyEp || 1;
-      let epSt = ep.streams || [];
-      if (!epSt.length) epSt = await within(s2Qualities(s2Path, seNum, epNum), 8000, []);
+      const qStreams = await within(s2Qualities(s2Path, seNum, epNum), onlyEp > 0 ? 12000 : 10000, []);
+      const combined = [];
+      const seenU = new Set();
+      for (const st of [...(qStreams || []), ...(ep.streams || [])]) {
+        const u = String((st && st.url) || "").trim();
+        if (!u || seenU.has(u)) continue;
+        seenU.add(u);
+        combined.push(st);
+      }
       const epDls = [], epSts = [];
-      addS2StreamList(epSt, epDls, epSts, seNum, epNum, s2It.lang);
+      addS2StreamList(combined, epDls, epSts, seNum, epNum, s2It.lang);
       if (epDls.length || epSts.length) {
         mergeEpGroup(epMap, { season: seNum, episode: epNum, title: ep.title || ("Episode " + epNum), streams: epSts, downloads: epDls });
       }
@@ -1183,7 +1294,10 @@ async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint 
       }
     }
   } else if (src === "s2") {
-    const d = await within(s2Detail(id), 15000);
+    const [d] = await Promise.all([
+      within(s2Detail(id), 15000),
+      !id.startsWith("/series/") ? within(s2Qualities(id, 0, 0), 13000, []) : Promise.resolve([]),
+    ]);
     if (d) {
       item = await resolveS2Worker(id, d, episodeMap, seasonMap, downloadOptions, streamOptions, seasonOf(nameHint) || 1);
       synopsis = d.synopsis || "";
@@ -1346,19 +1460,31 @@ async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint 
 
   const hasDirectFiles = downloadOptions.some((d) => d.format !== "PAGE") || episodes.some((e) => e.downloads.some((d) => d.format !== "PAGE"));
   if (!hasDirectFiles && s4PageDownloads.length > 0) downloadOptions.push(...s4PageDownloads);
-  downloadOptions.sort((a, b) => (a.format === "PAGE" ? 1 : 0) - (b.format === "PAGE" ? 1 : 0) || parseResNum(b.quality) - parseResNum(a.quality));
 
-  const allDls = [...downloadOptions, ...episodes.flatMap((e) => e.downloads)];
-  const allSts = [...streamOptions, ...episodes.flatMap((e) => e.streams)];
+  const rankedDownloads = dedupeAndSortDownloads(downloadOptions);
+  const rankedStreams = dedupeAndSortStreams(streamOptions);
+
+  const allDls = [...rankedDownloads, ...episodes.flatMap((e) => e.downloads)];
+  const allSts = [...rankedStreams, ...episodes.flatMap((e) => e.streams)];
+
+  const topDl = rankedDownloads[0] || null;
+  const epDl = (episodes[0] && (episodes[0].bestDownload || episodes[0].downloads?.[0])) || null;
+  const bestDownload = topDl && epDl ? (dedupeAndSortDownloads([topDl, epDl])[0] || topDl) : (topDl || epDl);
+
+  const topSt = rankedStreams[0] || null;
+  const epSt = (episodes[0] && (episodes[0].bestStream || episodes[0].streams?.[0])) || null;
+  const bestStream = topSt && epSt ? (dedupeAndSortStreams([topSt, epSt])[0] || topSt) : (topSt || epSt);
 
   return {
     ok: true,
     item,
     synopsis,
-    qualities: [...new Set([...allDls.map((d) => d.quality), ...allSts.map((s) => s.quality)].filter(Boolean))],
+    qualities: [...new Set([...allDls.map((d) => d.quality), ...allSts.map((s) => s.quality)].filter(Boolean))].sort((a, b) => parseResNum(b) - parseResNum(a)),
     languages: [...new Set([item.lang, ...audioList, ...allDls.map((d) => d.language), ...allSts.map((s) => s.language)].filter(Boolean))],
-    downloadOptions,
-    streamOptions,
+    bestDownload,
+    bestStream,
+    downloadOptions: rankedDownloads,
+    streamOptions: rankedStreams,
     episodes,
     seasons: seasons.length > 0 ? seasons : undefined,
   };
@@ -1372,8 +1498,11 @@ async function resolveUniversalEpisodeWorker(src, id, se, ep, nameHint = "") {
     src !== "s1" && baseName ? within(s1Search(noSeason(baseName)), 7000, []) : Promise.resolve([]),
     src !== "s2" && baseName ? within(s2Search(noSeason(baseName)), 7000, []) : Promise.resolve([]),
   ]);
-  const s1Id = src === "s1" ? id : ((s1Hits.find((h) => keyOf(noSeason(h.name)) === keyOf(noSeason(baseName))) || {}).path || "");
-  const s2Id = src === "s2" ? id : ((s2Hits.find((h) => keyOf(noSeason(h.name)) === keyOf(noSeason(baseName))) || {}).path || "");
+  const wantKey = keyOf(noSeason(baseName));
+  const s1Id = src === "s1" ? id : ((s1Hits.find((h) => keyOf(noSeason(h.name)) === wantKey) || {}).path || "");
+  const s2Same = s2Hits.filter((h) => keyOf(noSeason(h.name)) === wantKey);
+  const s2SeMatch = s2Same.find((h) => (seasonOf(h.title) || 1) === seNum) || s2Same[0];
+  const s2Id = src === "s2" ? id : ((s2SeMatch && s2SeMatch.path) || "");
   await Promise.all([
     s1Id ? (async () => {
       const d = await within(s1Detail(s1Id, seNum, epNum), 10000);
@@ -1393,7 +1522,7 @@ async function resolveUniversalEpisodeWorker(src, id, se, ep, nameHint = "") {
       if (d) await resolveS2Worker(s2Id, d, epMap, new Map(), [], [], seNum, epNum);
     })() : Promise.resolve(),
   ]);
-  return { ok: true, episode: epMap.get(seNum + ":" + epNum) || { season: seNum, episode: epNum, title: `Season ${seNum} Episode ${epNum}`, streams: [], downloads: [] } };
+  return { ok: true, episode: epMap.get(seNum + ":" + epNum) || { season: seNum, episode: epNum, title: `Season ${seNum} Episode ${epNum}`, bestDownload: null, bestStream: null, streams: [], downloads: [] } };
 }
 
 function interleave(...lists) {
@@ -1560,7 +1689,388 @@ async function raw(route, url, cors) {
 async function admin(request, url, route) {
   if (!E.ADMIN_PASSWORD) return new Response("Set ADMIN_PASSWORD secret in Cloudflare Worker settings.", { status: 200 });
   if (route === "/admin" && request.method === "GET") {
-    return new Response("<!doctype html><meta charset=utf-8><title>CINEDOR Admin</title><body style='background:#0b0b0d;color:#f2f2f3;font-family:system-ui;padding:24px'><h1>CINEDOR Universal API v2.1.0</h1><p>Use the CINEDOR Web Admin Console or /admin/api/* endpoints with authenticated session.</p></body>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+    return new Response("<!doctype html><meta charset=utf-8><title>CINEDOR Admin</title><body style='background:#0b0b0d;color:#f2f2f3;font-family:system-ui;padding:24px'><h1>CINEDOR Universal API v2.5.0</h1><p>Use the CINEDOR Web Admin Console or /admin/api/* endpoints with authenticated session.</p></body>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
   return json({ ok: false, error: "Admin API requires session cookie" }, 401, {});
 }
+
+// ---------- Remote JSON Config, Stream Proxy & Standalone Watch Player ----------
+
+function getWorkerRemoteConfig(originBase) {
+  const baseDefault = String(originBase || "").replace(/\/+$/, "");
+  const def = {
+    schemaVersion: 1,
+    updatedAt: Date.now(),
+    appName: "CINEDOR",
+    apiBaseUrl: baseDefault,
+    maintenanceMode: SET.api_off === "1",
+    maintenanceMessage: "",
+    requireApiKey: SET.require_key === "1",
+    features: { home: true, search: true, downloads: true, streaming: true, liveTv: true, sports: true, subtitles: true },
+    servers: {
+      s1: { enabled: !off("s1"), priority: 1, name: "Cinedor Server 1" },
+      s2: { enabled: !off("s2"), priority: 2, name: "Cinedor Server 2" },
+      s3: { enabled: !off("s3"), priority: 3, name: "Cinedor Server 3" },
+      s4: { enabled: !off("s4"), priority: 4, name: "Cinedor Server 4" },
+      s5: { enabled: !off("s5"), priority: 5, name: "Cinedor Server 5" },
+      s6: { enabled: !off("s6"), priority: 6, name: "Cinedor Server 6" },
+      rt: { enabled: !off("rt"), priority: 7, name: "Cinedor Stream Server" },
+      tv: { enabled: !off("tv"), priority: 8, name: "Cinedor Live TV" },
+    },
+    player: {
+      brandName: "CINEDOR",
+      accentColor: "#E50914",
+      logoText: "CINEDOR",
+      watermarkText: "CINEDOR",
+      watermarkEnabled: true,
+      autoplay: false,
+      allowDownloadButton: true,
+      allowQualitySwitch: true,
+      allowSpeedControl: true,
+      allowPip: true,
+      allowIframeEmbed: true,
+      embedUrlTemplate: baseDefault + "/watch?src={src}&id={id}",
+      defaultQuality: "best",
+      proxyMode: "auto",
+      lockToMyPlayer: true,
+      allowedEmbedOrigins: "",
+    },
+    appUpdate: { latestVersion: "1.0.0", minVersion: "1.0.0", forceUpdate: false, updateUrl: "", message: "" },
+    notice: { enabled: false, title: "", message: "", ctaText: "", ctaUrl: "" },
+    ads: { enabled: false, provider: "none", bannerId: "", interstitialId: "", vastUrl: "" },
+    extra: {},
+  };
+  let stored = {};
+  if (SET.remote_config_json) {
+    try { stored = JSON.parse(SET.remote_config_json) || {}; } catch { stored = {}; }
+  }
+  const merged = {
+    ...def,
+    ...stored,
+    features: { ...def.features, ...(stored.features || {}) },
+    player: { ...def.player, ...(stored.player || {}) },
+    appUpdate: { ...def.appUpdate, ...(stored.appUpdate || {}) },
+    notice: { ...def.notice, ...(stored.notice || {}) },
+    ads: { ...def.ads, ...(stored.ads || {}) },
+    servers: { ...def.servers },
+  };
+  for (const sid of ["s1", "s2", "s3", "s4", "s5", "s6", "rt", "tv"]) {
+    const ss = stored.servers && stored.servers[sid];
+    merged.servers[sid] = {
+      enabled: !off(sid),
+      priority: (ss && Number(ss.priority)) || def.servers[sid].priority,
+      name: (ss && ss.name) || def.servers[sid].name,
+    };
+  }
+  const base = (merged.apiBaseUrl && isSafePublicUrl(merged.apiBaseUrl) ? merged.apiBaseUrl : baseDefault).replace(/\/+$/, "");
+  const rawCp = String(merged.customConfigPath || "/cinedor.json").trim();
+  const customPath = /^\/[a-zA-Z0-9._\-\/]{1,80}$/.test(rawCp) && !rawCp.includes("..") ? rawCp.replace(/\/+$/, "") : "/cinedor.json";
+  merged.apiBaseUrl = base;
+  merged.customConfigPath = customPath;
+  merged.requireApiKey = SET.require_key === "1";
+  merged.maintenanceMode = Boolean(merged.maintenanceMode) || SET.api_off === "1";
+  merged.player.embedUrlTemplate = String(merged.player.embedUrlTemplate || "{base}/watch?src={src}&id={id}").replace("{base}", base);
+  merged.endpoints = {
+    config: base + "/config",
+    customConfig: base + customPath,
+    health: base + "/health",
+    home: base + "/home",
+    list: base + "/list?cat=movies&page=1",
+    search: base + "/search?q={query}",
+    resolve: base + "/u/resolve?src={src}&id={id}",
+    episode: base + "/u/episode?src={src}&id={id}&se={se}&ep={ep}&name={name}",
+    servers: base + "/u/servers",
+    tv: base + "/tv",
+    generateLink: base + "/links/generate",
+    streamProxy: base + "/stream?url={encodedUrl}&src={src}",
+    playerEmbed: base + "/watch?src={src}&id={id}",
+    playerDirect: base + "/watch?url={encodedUrl}&title={title}",
+  };
+  return merged;
+}
+
+function refererForStream(rawUrl, src) {
+  if (src === "s1" || /hakunaymatata\.com|aoneroom\.com/i.test(rawUrl)) return MB_WEB_ORIGIN + "/";
+  if (src === "s5" || /filmsoo\.vip/i.test(rawUrl)) return "https://filmsoo.vip/";
+  if (src === "s2" || /movielinkbd/i.test(rawUrl)) return "https://movielinkbd.work/";
+  return "";
+}
+
+async function workerStreamHmac(rawUrl, src, expMs) {
+  const secret = String(E.TOKEN_SECRET || E.ADMIN_PASSWORD || "cinedor-worker-lock");
+  const encTxt = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", encTxt.encode("stream_player:" + secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sigBuf = await crypto.subtle.sign("HMAC", key, encTxt.encode(expMs + "." + String(src || "").toLowerCase() + "." + rawUrl));
+  return btoa(String.fromCharCode(...new Uint8Array(sigBuf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function buildSignedWorkerStreamUrl(origin, rawUrl, src, forDownload) {
+  const cleanSrc = String(src || "").trim().toLowerCase();
+  const expMs = Date.now() + 3 * 3600 * 1000;
+  const pt = await workerStreamHmac(rawUrl, cleanSrc, expMs);
+  return origin + "/stream?url=" + enc(rawUrl) + (cleanSrc ? "&src=" + enc(cleanSrc) : "") + "&pe=" + expMs + "&pt=" + enc(pt) + (forDownload ? "&dl=1" : "");
+}
+
+async function applyWorkerPlayerLock(payload, originBase, epParams) {
+  const cfg = getWorkerRemoteConfig(originBase);
+  const lockEnabled = Boolean(cfg.player.lockToMyPlayer);
+  const srcId = (epParams && epParams.get("src")) || payload.resolvedSrc || payload.primarySrc || (payload.item && payload.item.src) || "";
+  const itemId = (epParams && epParams.get("id")) || (payload.item && payload.item.id) || "";
+  const name = (epParams && epParams.get("name")) || (payload.item && (payload.item.name || payload.item.title)) || "";
+  const watchUrl = originBase + "/watch?src=" + enc(srcId) + "&id=" + enc(itemId) + (name ? "&name=" + enc(name) : "");
+  const lockSt = async (st) => {
+    if (!st || !st.url) return st;
+    const out = { ...st, playerUrl: watchUrl };
+    if (st.type === "mp4" || st.type === "hls") {
+      const signed = await buildSignedWorkerStreamUrl(originBase, String(st.url), String(st.src || ""), false);
+      out.proxyUrl = signed;
+      if (lockEnabled) out.url = signed;
+    }
+    return out;
+  };
+  const out = { ...payload, playerUrl: watchUrl, playerLocked: lockEnabled };
+  if (Array.isArray(payload.streamOptions)) out.streamOptions = await Promise.all(payload.streamOptions.map(lockSt));
+  if (Array.isArray(payload.streams)) out.streams = await Promise.all(payload.streams.map(lockSt));
+  if (payload.bestStream) out.bestStream = await lockSt(payload.bestStream);
+  if (payload.episode && Array.isArray(payload.episode.streams)) {
+    out.episode = {
+      ...payload.episode,
+      streams: await Promise.all(payload.episode.streams.map(lockSt)),
+      bestStream: payload.episode.bestStream ? await lockSt(payload.episode.bestStream) : null,
+    };
+  }
+  return out;
+}
+
+async function handleStreamProxy(request, url, cors) {
+  const target = String(url.searchParams.get("url") || "").trim();
+  const src = String(url.searchParams.get("src") || "").trim().toLowerCase();
+  const pe = String(url.searchParams.get("pe") || "").trim();
+  const pt = String(url.searchParams.get("pt") || "").trim();
+  const isDl = url.searchParams.get("dl") === "1";
+
+  if (!target || !isSafePublicUrl(target)) {
+    return json({ ok: false, error: "Invalid or disallowed stream URL" }, 400, cors);
+  }
+  const cfg = getWorkerRemoteConfig(url.origin);
+  if (cfg.player.lockToMyPlayer) {
+    const expNum = Number(pe);
+    const expected = pe && pt && Number.isFinite(expNum) && expNum >= Date.now()
+      ? await workerStreamHmac(target, src, expNum)
+      : "";
+    if (!expected || expected !== pt) {
+      return json({ ok: false, error: "Playback is locked to CINEDOR Player only.", playerUrl: url.origin + "/watch" }, 403, cors);
+    }
+    if (isDl && !cfg.player.allowDownloadButton) {
+      return json({ ok: false, error: "Downloads disabled by administrator." }, 403, cors);
+    }
+    if (String(request.headers.get("Sec-Fetch-Dest") || "").toLowerCase() === "document" && !isDl) {
+      return json({ ok: false, error: "Direct browser playback blocked. Use CINEDOR Player.", playerUrl: url.origin + "/watch" }, 403, cors);
+    }
+  }
+
+  const hdrs = { "User-Agent": UA["User-Agent"], Accept: "*/*" };
+  const ref = refererForStream(target, src);
+  if (ref) hdrs.Referer = ref;
+  const range = request.headers.get("Range");
+  if (range) hdrs.Range = range;
+
+  const up = await fetch(target, { method: request.method === "HEAD" ? "HEAD" : "GET", headers: hdrs, redirect: "follow" });
+  const ct = (up.headers.get("Content-Type") || "").toLowerCase();
+  const clNum = Number(up.headers.get("Content-Length") || "0");
+  let isPlaylist = /\.m3u8(\?|$)/i.test(target) || ct.includes("mpegurl");
+  let peekedText = null;
+  let passthroughBody = up.body;
+  let overrideCt = null;
+
+  if (!isPlaylist && request.method === "GET" && up.ok && !ct.startsWith("video/") && !ct.startsWith("audio/") && (ct.startsWith("image/") || clNum === 0 || clNum < 2 * 1024 * 1024) && up.body) {
+    const reader = up.body.getReader();
+    const first = await reader.read();
+    if (!first.done && first.value) {
+      const head = new TextDecoder().decode(first.value.slice(0, 64)).trimStart();
+      if (head.startsWith("#EXTM3U") && (clNum === 0 || clNum < 2 * 1024 * 1024)) {
+        isPlaylist = true;
+        const parts = [first.value];
+        while (true) {
+          const nxt = await reader.read();
+          if (nxt.done) break;
+          if (nxt.value) parts.push(nxt.value);
+        }
+        const total = parts.reduce((n, a) => n + a.length, 0);
+        const merged = new Uint8Array(total);
+        let off = 0;
+        for (const a of parts) { merged.set(a, off); off += a.length; }
+        peekedText = new TextDecoder().decode(merged);
+      } else {
+        if (ct.startsWith("image/")) {
+          const box = first.value.length >= 8 ? String.fromCharCode(first.value[4], first.value[5], first.value[6], first.value[7]) : "";
+          if (box === "ftyp" || box === "moof" || box === "styp" || box === "sidx" || box === "moov" || box === "mdat") {
+            overrideCt = "video/mp4";
+          } else if (first.value[0] === 0x47) {
+            overrideCt = "video/mp2t";
+          }
+        }
+        passthroughBody = new ReadableStream({
+          start(c) { c.enqueue(first.value); },
+          async pull(c) {
+            const nxt = await reader.read();
+            if (nxt.done) c.close();
+            else if (nxt.value) c.enqueue(nxt.value);
+          },
+          cancel(r) { return reader.cancel(r); },
+        });
+      }
+    }
+  }
+
+  if (isPlaylist && request.method === "GET" && up.ok) {
+    const text = peekedText !== null ? peekedText : await up.text();
+    const signRef = async (rawRef) => {
+      const abs = new URL(rawRef.trim(), target).toString();
+      if (!isSafePublicUrl(abs)) return null;
+      return cfg.player.lockToMyPlayer
+        ? await buildSignedWorkerStreamUrl(url.origin, abs, src, false)
+        : url.origin + "/stream?url=" + enc(abs) + (src ? "&src=" + enc(src) : "");
+    };
+    const lines = text.split(/\r?\n/);
+    const rewrittenLines = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) { rewrittenLines.push(line); continue; }
+      if (trimmed.startsWith("#")) {
+        let outLine = line;
+        for (const m of line.matchAll(/URI="([^"]+)"/gi)) {
+          try {
+            const rep = await signRef(m[1]);
+            if (rep) outLine = outLine.replace(m[0], `URI="${rep}"`);
+          } catch {}
+        }
+        rewrittenLines.push(outLine);
+        continue;
+      }
+      try {
+        const rep = await signRef(trimmed);
+        rewrittenLines.push(rep || line);
+      } catch {
+        rewrittenLines.push(line);
+      }
+    }
+    return new Response(rewrittenLines.join("\n"), {
+      status: up.status,
+      headers: { ...cors, "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store" },
+    });
+  }
+
+  const outHeaders = new Headers(cors);
+  for (const k of ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"]) {
+    const v = up.headers.get(k);
+    if (v) outHeaders.set(k, v);
+  }
+  if (overrideCt) outHeaders.set("Content-Type", overrideCt);
+  if (url.searchParams.get("dl") === "1") {
+    const brandRaw = String((cfg.player && cfg.player.brandName) || "Cinedor").replace(/[\x00-\x1f\r\n"/\\<>:*?|;]+/g, " ").trim().slice(0, 32) || "Cinedor";
+    const titleRaw = String(url.searchParams.get("title") || url.searchParams.get("name") || "Video").replace(/[\x00-\x1f\r\n"/\\<>:*?|;]+/g, " ").trim().slice(0, 96) || "Video";
+    const qRaw = String(url.searchParams.get("q") || "").replace(/[^A-Za-z0-9._ -]/g, "").trim().slice(0, 24);
+    const qTag = qRaw && !/^hd$/i.test(qRaw) ? ` (${qRaw})` : "";
+    const seN = Number(url.searchParams.get("se") || 0);
+    const epN = Number(url.searchParams.get("ep") || 0);
+    const epTag = seN > 0 && epN > 0 ? ` S${String(seN).padStart(2, "0")}E${String(epN).padStart(2, "0")}` : epN > 0 ? ` E${String(epN).padStart(2, "0")}` : "";
+    const effCt = (overrideCt || ct || "").toLowerCase();
+    const fmtRaw = String(url.searchParams.get("fmt") || "").toLowerCase();
+    const ext = effCt.includes("matroska") || fmtRaw === "mkv" || /\.mkv(\?|$)/i.test(target) ? "mkv" : effCt.includes("webm") || fmtRaw === "webm" ? "webm" : "mp4";
+    const utf8 = `${brandRaw} - ${titleRaw}${epTag}${qTag}.${ext}`.replace(/\s{2,}/g, " ").trim();
+    const ascii = utf8.replace(/[^\x20-\x7E]/g, "").trim() || `${brandRaw} - Video.${ext}`;
+    outHeaders.set("Content-Disposition", `attachment; filename="${ascii}"; filename*=UTF-8''${enc(utf8)}`);
+    outHeaders.set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, Content-Range, Accept-Ranges");
+  }
+  return new Response(request.method === "HEAD" ? null : passthroughBody, { status: up.status, headers: outHeaders });
+}
+
+function renderWatchPlayerPage(url) {
+  const esc = (s) => String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const cfg = getWorkerRemoteConfig(url.origin);
+  const accent = /^#[0-9a-fA-F]{6}$/.test(cfg.player.accentColor) ? cfg.player.accentColor : "#E50914";
+  const brand = esc(cfg.player.logoText || cfg.player.brandName || "CINEDOR");
+  const wm = cfg.player.watermarkEnabled ? esc(cfg.player.watermarkText || cfg.player.brandName || "CINEDOR") : "";
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>${brand} Player</title>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}body{background:#000;color:#fff;font-family:system-ui,sans-serif;height:100vh;overflow:hidden;display:flex;flex-direction:column}
+#wrap{position:relative;flex:1;width:100%;height:100%;background:#000;display:flex;align-items:center;justify-content:center}
+video{width:100%;height:100%;object-fit:contain;background:#000}
+#top{position:absolute;top:0;left:0;right:0;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;background:linear-gradient(180deg,rgba(0,0,0,.85),transparent);z-index:5;font-size:13px}
+#brand{font-weight:900;color:${accent};letter-spacing:-.02em}
+#wm{position:absolute;top:48px;right:16px;color:rgba(255,255,255,.3);font-weight:800;font-size:12px;letter-spacing:.12em;text-transform:uppercase;pointer-events:none;z-index:4}
+#bar{position:absolute;bottom:14px;right:14px;display:flex;gap:8px;z-index:6}
+select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;border-radius:8px;padding:6px 10px;font-size:12px;text-decoration:none;cursor:pointer}
+#msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#0b0b0d;color:#c8c8d0;font-size:14px;z-index:10;padding:20px;text-align:center}
+</style></head><body>
+<div id="wrap">
+  <div id="top"><div><span id="brand">${brand}</span> · <span id="title">Loading...</span></div></div>
+  ${wm ? `<div id="wm">${wm}</div>` : ""}
+  <video id="v" controls playsinline></video>
+  <div id="bar"><select id="q" hidden></select><a id="dl" class="btn" hidden download>Download</a></div>
+  <div id="msg">Preparing player...</div>
+</div>
+<script>
+(async function(){
+  const p = new URLSearchParams(location.search);
+  const v = document.getElementById('v'), q = document.getElementById('q'), dl = document.getElementById('dl'), msg = document.getElementById('msg'), titleEl = document.getElementById('title');
+  const proxyMode = ${JSON.stringify(cfg.player.proxyMode || "auto")};
+  let streams = [], cur = null, hls = null, triedProxy = false;
+  function loadStream(st, useProxy){
+    if(!st) return;
+    cur = st;
+    if(hls){ hls.destroy(); hls = null; }
+    const alreadyProxied = /\/stream\?/i.test(st.url);
+    const u = alreadyProxied ? st.url : (useProxy ? '/stream?url=' + encodeURIComponent(st.url) + '&src=' + encodeURIComponent(st.src || '') : st.url);
+    const isHls = st.type === 'hls' || /\\.m3u8(\\?|$)/i.test(st.url);
+    if(isHls && window.Hls && Hls.isSupported()){
+      hls = new Hls(); hls.loadSource(u); hls.attachMedia(v);
+      hls.on(Hls.Events.ERROR, function(_, d){ if(d.fatal && !alreadyProxied && !useProxy && proxyMode !== 'direct'){ triedProxy = true; loadStream(st, true); } });
+    } else { v.src = u; v.load(); }
+    if(st.type === 'mp4' && ${JSON.stringify(Boolean(cfg.player.allowDownloadButton))}){
+      dl.href = alreadyProxied ? (st.url.includes('dl=1') ? st.url : st.url + '&dl=1') : ('/stream?url=' + encodeURIComponent(st.url) + '&src=' + encodeURIComponent(st.src || '') + '&dl=1');
+      dl.hidden = false;
+    } else { dl.hidden = true; }
+  }
+  v.addEventListener('error', function(){
+    if(cur && !triedProxy && proxyMode !== 'direct'){ triedProxy = true; loadStream(cur, true); }
+  });
+  const direct = p.get('url');
+  if(direct){
+    titleEl.textContent = p.get('title') || '${brand}';
+    streams = [{ url: direct, src: p.get('src') || '', type: /\\.m3u8(\\?|$)/i.test(direct) ? 'hls' : 'mp4', quality: 'HD' }];
+    msg.style.display = 'none';
+    loadStream(streams[0], proxyMode === 'always');
+    return;
+  }
+  const src = p.get('src') || 's1', id = p.get('id') || '';
+  if(!id){ msg.textContent = 'Missing video id or url parameter.'; return; }
+  const r = await fetch('/u/resolve?src=' + encodeURIComponent(src) + '&id=' + encodeURIComponent(id) + '&name=' + encodeURIComponent(p.get('name') || ''));
+  const data = await r.json();
+  if(!data || !data.ok){ msg.textContent = (data && data.error) || 'Failed to resolve media.'; return; }
+  titleEl.textContent = (data.item && (data.item.name || data.item.title)) || id;
+  streams = (data.streamOptions || []).filter(s => s.type === 'mp4' || s.type === 'hls');
+  if(!streams.length && data.episodes && data.episodes[0]){ streams = (data.episodes[0].streams || []).filter(s => s.type === 'mp4' || s.type === 'hls'); }
+  if(!streams.length){ msg.textContent = 'No direct playable MP4/HLS stream found.'; return; }
+  if(streams.length > 1){
+    q.hidden = false;
+    streams.forEach((s, i) => { const o = document.createElement('option'); o.value = i; o.textContent = (s.quality || 'HD') + ' · ' + String(s.type || '').toUpperCase() + (s.language ? ' · ' + s.language : ''); q.appendChild(o); });
+    q.onchange = () => { const t = v.currentTime; triedProxy = false; const st = streams[Number(q.value)]; loadStream(st, proxyMode === 'always' || st.src === 's1'); v.addEventListener('loadedmetadata', () => { if(t > 0) v.currentTime = t; }, { once: true }); };
+  }
+  msg.style.display = 'none';
+  loadStream(streams[0], proxyMode === 'always' || streams[0].src === 's1');
+})();
+</script></body></html>`;
+  const hdrs = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" };
+  if (!cfg.player.allowIframeEmbed) {
+    hdrs["Content-Security-Policy"] = "frame-ancestors 'none'";
+  } else if (cfg.player.allowedEmbedOrigins) {
+    const origins = String(cfg.player.allowedEmbedOrigins).split(/[\s,]+/).map((s) => s.trim()).filter((s) => /^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(s));
+    if (origins.length) hdrs["Content-Security-Policy"] = "frame-ancestors 'self' " + origins.join(" ");
+  }
+  return new Response(html, { status: 200, headers: hdrs });
+}
+

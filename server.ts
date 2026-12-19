@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import express from 'express';
@@ -17,8 +19,10 @@ import {
   randomCode,
   rateOk,
   requireAdmin,
+  signStreamProxyToken,
   verifyAdminPassword,
   verifyAdminSession,
+  verifyStreamProxyToken,
 } from './server/security.ts';
 import {
   VERSION,
@@ -27,6 +31,7 @@ import {
   getHomeCatalog,
   getTvChannels,
   logServerError,
+  prewarmEngineCaches,
   probeAllServers,
   recordApiUsage,
   resolveUniversalEpisode,
@@ -55,6 +60,13 @@ import {
   verifyAndResolveLink,
   verifyLinkTokenOnly,
 } from './server/linkService.ts';
+import {
+  getEffectiveRemoteConfig,
+  getStoredRemoteConfig,
+  resetRemoteConfig,
+  sanitizeCustomConfigPath,
+  saveRemoteConfig,
+} from './server/remoteConfig.ts';
 import type { ServerId } from './src/types/cinedor.ts';
 
 const PORT = 3000;
@@ -64,12 +76,62 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '512kb' }));
 
+  // Fast built-in Gzip + Weak ETag/304 middleware for JSON responses (no external deps)
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' || req.path === '/api/u/stream' || req.path === '/api/d/file') {
+      next();
+      return;
+    }
+    const origJson = res.json.bind(res);
+    res.json = ((body: any) => {
+      try {
+        if (res.headersSent) return origJson(body);
+        const payload = JSON.stringify(body);
+        const buf = Buffer.from(payload, 'utf8');
+        const isPublicCacheable =
+          req.path.startsWith('/api/u/home') ||
+          req.path.startsWith('/api/u/list') ||
+          req.path.startsWith('/api/u/search') ||
+          req.path.startsWith('/api/u/servers') ||
+          req.path.startsWith('/api/u/config') ||
+          req.path === '/config' ||
+          req.path.endsWith('.json');
+        if (isPublicCacheable && res.statusCode === 200) {
+          const etag = `W/"${createHash('sha1').update(buf).digest('base64url').slice(0, 16)}"`;
+          res.setHeader('ETag', etag);
+          if (req.headers['if-none-match'] === etag) {
+            res.status(304).end();
+            return res;
+          }
+        }
+        const acceptEncoding = String(req.headers['accept-encoding'] || '');
+        if (buf.length > 1024 && acceptEncoding.includes('gzip')) {
+          const gz = gzipSync(buf, { level: 4 });
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Length', String(gz.length));
+          res.setHeader('Vary', 'Accept-Encoding, Origin');
+          res.send(gz);
+          return res;
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Length', String(buf.length));
+        res.send(buf);
+        return res;
+      } catch {
+        return origJson(body);
+      }
+    }) as typeof res.json;
+    next();
+  });
+
   // ==================================================================================
   // Public API CORS, Key/Origin Enforcement & Rate Limit Middleware
   // (Never applied to /api/admin/* routes)
   // ==================================================================================
   const PUBLIC_API_PATHS = [
     '/health',
+    '/config',
     '/home',
     '/list',
     '/search',
@@ -501,6 +563,399 @@ async function startServer() {
   // ==================================================================================
   // Universal Download Management API Routes (/api/u/* and /api/links/*)
   // ==================================================================================
+  const getOriginBase = (req: express.Request) => {
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`).split(',')[0].trim();
+    return `${proto}://${host}`;
+  };
+
+  const STREAM_TOKEN_TTL_MS = 3 * 3600 * 1000;
+  const buildSignedStreamProxyUrl = (rawUrl: string, src: string, forDownload = false): string => {
+    const cleanSrc = String(src || '').trim().toLowerCase();
+    const expMs = Date.now() + STREAM_TOKEN_TTL_MS;
+    const pt = signStreamProxyToken(rawUrl, cleanSrc, expMs);
+    const qs = new URLSearchParams({ url: rawUrl });
+    if (cleanSrc) qs.set('src', cleanSrc);
+    qs.set('pe', String(expMs));
+    qs.set('pt', pt);
+    if (forDownload) qs.set('dl', '1');
+    return `/api/u/stream?${qs.toString()}`;
+  };
+
+  const lockStreamOption = (st: any, originBase: string, watchUrl: string, lockEnabled: boolean) => {
+    if (!st || !st.url) return st;
+    const out = { ...st, playerUrl: watchUrl };
+    if (st.type === 'mp4' || st.type === 'hls') {
+      const signedPath = buildSignedStreamProxyUrl(String(st.url), String(st.src || ''));
+      out.proxyUrl = `${originBase}${signedPath}`;
+      if (lockEnabled) {
+        out.url = signedPath;
+      }
+    }
+    return out;
+  };
+
+  const applyPlayerLockToMedia = (payload: any, originBase: string) => {
+    if (!payload || !payload.ok) return payload;
+    const cfg = getEffectiveRemoteConfig(originBase);
+    const lockEnabled = Boolean(cfg.player.lockToMyPlayer);
+    const srcId = payload.resolvedSrc || payload.primarySrc || payload.item?.src || '';
+    const itemId = payload.item?.id || '';
+    const title = payload.item?.name || payload.item?.title || '';
+    const watchQs = new URLSearchParams({ src: String(srcId), id: String(itemId) });
+    if (title) watchQs.set('name', String(title));
+    const watchUrl = `${originBase}/watch?${watchQs.toString()}`;
+
+    const lockList = (arr: any[]) =>
+      Array.isArray(arr) ? arr.map((s) => lockStreamOption(s, originBase, watchUrl, lockEnabled)) : [];
+
+    return {
+      ...payload,
+      playerUrl: watchUrl,
+      playerLocked: lockEnabled,
+      bestStream: payload.bestStream ? lockStreamOption(payload.bestStream, originBase, watchUrl, lockEnabled) : null,
+      streamOptions: lockList(payload.streamOptions),
+      episodes: Array.isArray(payload.episodes)
+        ? payload.episodes.map((ep: any) => ({
+            ...ep,
+            bestStream: ep.bestStream ? lockStreamOption(ep.bestStream, originBase, watchUrl, lockEnabled) : null,
+            streams: lockList(ep.streams),
+          }))
+        : payload.episodes,
+    };
+  };
+
+  const handlePublicConfig: express.RequestHandler = (req, res) => {
+    const cfg = getEffectiveRemoteConfig(getOriginBase(req));
+    res.setHeader('Cache-Control', req.query.fresh === '1' ? 'no-store' : 'public, max-age=60');
+    res.json({ ok: true, ...cfg });
+  };
+  app.get('/config', apiRateLimit, handlePublicConfig);
+  app.get('/api/u/config', apiRateLimit, handlePublicConfig);
+
+  // Enforce frame-ancestors policy on /watch according to Admin Remote Config
+  app.get('/watch', (req, res, next) => {
+    const cfg = getEffectiveRemoteConfig(getOriginBase(req));
+    if (!cfg.player.allowIframeEmbed) {
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+    } else if (cfg.player.allowedEmbedOrigins) {
+      const origins = cfg.player.allowedEmbedOrigins
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter((s) => /^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?$/.test(s));
+      if (origins.length > 0) {
+        res.setHeader('Content-Security-Policy', `frame-ancestors 'self' ${origins.join(' ')}`);
+      }
+    }
+    next();
+  });
+
+  // Safe SSRF-protected MP4 & HLS stream proxy (locked to CINEDOR Player via HMAC token when lockToMyPlayer is enabled)
+  app.all('/api/u/stream', apiRateLimit, async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(405).json({ ok: false, error: 'Method not allowed' });
+      return;
+    }
+    const targetUrl = String(req.query.url || '').trim();
+    const src = String(req.query.src || '').trim().toLowerCase();
+    const pe = String(req.query.pe || '').trim();
+    const pt = String(req.query.pt || '').trim();
+    const isDl = req.query.dl === '1';
+
+    if (!targetUrl || !isSafePublicUrl(targetUrl, false)) {
+      res.status(400).json({ ok: false, error: 'Invalid or unsafe stream URL' });
+      return;
+    }
+
+    const cfg = getEffectiveRemoteConfig(getOriginBase(req));
+    if (cfg.player.lockToMyPlayer) {
+      const validTok = verifyStreamProxyToken(targetUrl, src, pe, pt);
+      if (!validTok) {
+        res.status(403).json({
+          ok: false,
+          error: 'Playback is locked to CINEDOR Player only. Use /watch?src=...&id=... to play.',
+          playerUrl: `${getOriginBase(req)}/watch`,
+        });
+        return;
+      }
+      if (isDl && !cfg.player.allowDownloadButton) {
+        res.status(403).json({ ok: false, error: 'Direct downloads are disabled by administrator.' });
+        return;
+      }
+      const fetchDest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
+      if (fetchDest === 'document' && !isDl) {
+        res.status(403).json({
+          ok: false,
+          error: 'Direct browser playback is blocked. Open this video inside CINEDOR Player.',
+          playerUrl: `${getOriginBase(req)}/watch`,
+        });
+        return;
+      }
+    }
+
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 15000);
+    const onClose = () => {
+      if (!res.writableEnded) ctl.abort();
+    };
+    res.on('close', onClose);
+
+    try {
+      const upHeaders: Record<string, string> = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      };
+      if (typeof req.headers.range === 'string' && req.headers.range) {
+        upHeaders.Range = req.headers.range;
+      }
+      if (src === 's1' || /hakunaymatata\.com/i.test(targetUrl)) {
+        upHeaders.Referer = 'https://moviebox01.com/';
+      } else if (src === 's5' || /filmsoo\.vip/i.test(targetUrl)) {
+        upHeaders.Referer = 'https://filmsoo.vip/';
+      } else if (src === 's2' || /movielinkbd/i.test(targetUrl)) {
+        upHeaders.Referer = 'https://movielinkbd.work/';
+      }
+
+      const upRes = await fetch(targetUrl, {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers: upHeaders,
+        redirect: 'follow',
+        signal: ctl.signal,
+      });
+      clearTimeout(timer);
+
+      const finalUrl = upRes.url || targetUrl;
+      if (!isSafePublicUrl(finalUrl, false)) {
+        await upRes.body?.cancel().catch(() => {});
+        res.status(400).json({ ok: false, error: 'Blocked redirect target' });
+        return;
+      }
+
+      const ct = String(upRes.headers.get('content-type') || '').toLowerCase();
+      if (!upRes.ok && upRes.status !== 206) {
+        await upRes.body?.cancel().catch(() => {});
+        res.status(upRes.status >= 400 && upRes.status < 600 ? upRes.status : 502).json({
+          ok: false,
+          error: `Upstream returned HTTP ${upRes.status}`,
+        });
+        return;
+      }
+
+      const mightBeM3u8 =
+        ct.includes('mpegurl') ||
+        ct.includes('x-mpegurl') ||
+        /\.m3u8(\?|$)/i.test(targetUrl) ||
+        /\.m3u8(\?|$)/i.test(finalUrl);
+
+      const isKnownVideoBinary =
+        ct.startsWith('video/mp4') ||
+        ct.startsWith('video/webm') ||
+        ct.startsWith('video/x-matroska') ||
+        ct.startsWith('video/mp2t') ||
+        ct.startsWith('audio/');
+
+      const clNum = Number(upRes.headers.get('content-length') || '0');
+      const shouldPeekForM3u8 =
+        !mightBeM3u8 &&
+        !isKnownVideoBinary &&
+        req.method === 'GET' &&
+        (ct.startsWith('image/') || clNum === 0 || clNum < 2 * 1024 * 1024);
+
+      let isM3u8 = mightBeM3u8;
+      let peekedText: string | null = null;
+      let peekedBuffer: Buffer | null = null;
+
+      if (shouldPeekForM3u8 && upRes.body) {
+        const reader = upRes.body.getReader();
+        const firstChunk = await reader.read();
+        if (!firstChunk.done && firstChunk.value) {
+          const headStr = Buffer.from(firstChunk.value.slice(0, 64)).toString('utf8').trimStart();
+          if (headStr.startsWith('#EXTM3U') && (clNum === 0 || clNum < 2 * 1024 * 1024)) {
+            isM3u8 = true;
+            const chunks: Uint8Array[] = [firstChunk.value];
+            while (true) {
+              const next = await reader.read();
+              if (next.done) break;
+              if (next.value) chunks.push(next.value);
+            }
+            peekedText = Buffer.concat(chunks).toString('utf8');
+          } else {
+            // Not a playlist — stream first chunk + remainder straight through
+            const restStream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(firstChunk.value!);
+              },
+              async pull(controller) {
+                const next = await reader.read();
+                if (next.done) controller.close();
+                else if (next.value) controller.enqueue(next.value);
+              },
+              cancel(reason) {
+                return reader.cancel(reason);
+              },
+            });
+            // Handle disguised MPEG-TS (0x47) and fMP4/CMAF (ftyp/moof/styp/sidx) segments
+            const firstByte = firstChunk.value[0];
+            const boxType =
+              firstChunk.value.length >= 8
+                ? Buffer.from(firstChunk.value.slice(4, 8)).toString('ascii')
+                : '';
+            const isFmp4 =
+              boxType === 'ftyp' ||
+              boxType === 'moof' ||
+              boxType === 'styp' ||
+              boxType === 'sidx' ||
+              boxType === 'moov' ||
+              boxType === 'mdat';
+            const outCt = ct.startsWith('image/')
+              ? isFmp4
+                ? 'video/mp4'
+                : firstByte === 0x47
+                  ? 'video/mp2t'
+                  : ct || 'application/octet-stream'
+              : ct || 'application/octet-stream';
+            res.status(upRes.status);
+            res.setHeader('Content-Type', outCt);
+            if (req.query.dl === '1') {
+              const dlNames = buildBrandedDownloadFilename({
+                title: String(req.query.title || req.query.name || 'Video'),
+                quality: String(req.query.q || ''),
+                format: String(req.query.fmt || ''),
+                season: Number(req.query.se || 0) || undefined,
+                episode: Number(req.query.ep || 0) || undefined,
+                contentType: outCt,
+                url: finalUrl,
+                brand: cfg.player.brandName || 'Cinedor',
+              });
+              res.setHeader('Content-Disposition', `attachment; filename="${dlNames.ascii}"; filename*=UTF-8''${encodeURIComponent(dlNames.utf8)}`);
+            }
+            res.setHeader('Accept-Ranges', upRes.headers.get('accept-ranges') || 'bytes');
+            res.setHeader('Cache-Control', 'private, max-age=60');
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, Content-Range, Accept-Ranges');
+            const cl = upRes.headers.get('content-length');
+            const cr = upRes.headers.get('content-range');
+            if (cl) res.setHeader('Content-Length', cl);
+            if (cr) res.setHeader('Content-Range', cr);
+            const peekNodeStream = Readable.fromWeb(
+              restStream as unknown as NodeWebReadableStream
+            );
+            peekNodeStream.on('error', () => {
+              if (!res.headersSent) res.status(502).end();
+              else res.destroy();
+            });
+            await new Promise<void>((resolve) => {
+              const done = () => {
+                peekNodeStream.destroy();
+                resolve();
+              };
+              res.once('finish', done);
+              res.once('close', done);
+              peekNodeStream.pipe(res);
+            });
+            return;
+          }
+        } else {
+          peekedBuffer = Buffer.alloc(0);
+        }
+      }
+
+      if (isM3u8 && req.method === 'GET') {
+        const text = peekedText !== null ? peekedText : await upRes.text();
+        const baseObj = new URL(finalUrl);
+        const proxyLine = (rawRef: string) => {
+          const trimmed = rawRef.trim();
+          if (!trimmed) return trimmed;
+          try {
+            const abs = new URL(trimmed, baseObj).toString();
+            if (!isSafePublicUrl(abs, false)) return '';
+            return cfg.player.lockToMyPlayer
+              ? buildSignedStreamProxyUrl(abs, src)
+              : `/api/u/stream?url=${encodeURIComponent(abs)}${src ? `&src=${encodeURIComponent(src)}` : ''}`;
+          } catch {
+            return trimmed;
+          }
+        };
+        const rewritten = text
+          .split(/\r?\n/)
+          .map((line) => {
+            const t = line.trim();
+            if (!t) return line;
+            if (t.startsWith('#')) {
+              return line.replace(/URI="([^"]+)"/gi, (_m, uri) => {
+                const proxied = proxyLine(uri);
+                return proxied ? `URI="${proxied}"` : _m;
+              });
+            }
+            return proxyLine(t) || line;
+          })
+          .join('\n');
+
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.status(200).send(rewritten);
+        return;
+      }
+
+      if (peekedBuffer !== null) {
+        res.status(upRes.status).end(peekedBuffer);
+        return;
+      }
+
+      res.status(upRes.status);
+      res.setHeader('Content-Type', ct || 'video/mp4');
+      if (req.query.dl === '1') {
+        const dlNames = buildBrandedDownloadFilename({
+          title: String(req.query.title || req.query.name || 'Video'),
+          quality: String(req.query.q || ''),
+          format: String(req.query.fmt || ''),
+          season: Number(req.query.se || 0) || undefined,
+          episode: Number(req.query.ep || 0) || undefined,
+          contentType: ct,
+          url: finalUrl,
+          brand: cfg.player.brandName || 'Cinedor',
+        });
+        res.setHeader('Content-Disposition', `attachment; filename="${dlNames.ascii}"; filename*=UTF-8''${encodeURIComponent(dlNames.utf8)}`);
+      }
+      res.setHeader('Accept-Ranges', upRes.headers.get('accept-ranges') || 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length, Content-Range, Accept-Ranges');
+      const cl = upRes.headers.get('content-length');
+      const cr = upRes.headers.get('content-range');
+      if (cl) res.setHeader('Content-Length', cl);
+      if (cr) res.setHeader('Content-Range', cr);
+
+      if (req.method === 'HEAD' || !upRes.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(upRes.body as unknown as NodeWebReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.destroy();
+      });
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          nodeStream.destroy();
+          resolve();
+        };
+        res.once('finish', done);
+        res.once('close', done);
+        nodeStream.pipe(res);
+      });
+    } catch {
+      clearTimeout(timer);
+      if (!res.headersSent) {
+        res.status(502).json({ ok: false, error: 'Stream proxy error' });
+      }
+    } finally {
+      clearTimeout(timer);
+      res.off('close', onClose);
+    }
+  });
+
   app.get('/api/u/home', apiRateLimit, async (req, res) => {
     const t0 = Date.now();
     const auth = validateApiKeyIfRequired(req, { allowSameOriginPortal: true });
@@ -512,6 +967,7 @@ async function startServer() {
     const src = req.query.src ? String(req.query.src) : undefined;
     const data = await getHomeCatalog(src);
     recordApiUsage(auth.id, '/api/u/home', src ? `src=${src}` : '', 200, Date.now() - t0);
+    res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=600');
     res.json(data);
   });
 
@@ -528,6 +984,7 @@ async function startServer() {
     const src = req.query.src ? String(req.query.src) : undefined;
     const data = await getCategoryCatalog(cat, page, src);
     recordApiUsage(auth.id, '/api/u/list', `cat=${cat}&page=${page}`, data.ok ? 200 : 400, Date.now() - t0);
+    res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=600');
     res.json(data);
   });
 
@@ -543,8 +1000,60 @@ async function startServer() {
     const src = req.query.src ? String(req.query.src) : undefined;
     const items = await searchAllServers(q, src);
     recordApiUsage(auth.id, '/api/u/search', `q=${q}`, 200, Date.now() - t0);
+    res.setHeader('Cache-Control', 'public, max-age=90, stale-while-revalidate=300');
     res.json({ ok: true, q, items });
   });
+
+  const resolveFastCache = new Map<string, { at: number; data: any }>();
+  const resolveInflight = new Map<string, Promise<any>>();
+  const RESOLVE_FRESH_TTL = 10 * 60 * 1000;
+  const RESOLVE_STALE_TTL = 2 * 60 * 60 * 1000;
+
+  const getCachedResolve = async (params: {
+    src: ServerId;
+    id: string;
+    name: string;
+    year: string;
+    kind: 'movie' | 'series' | 'anime';
+    preferSrc?: ServerId;
+    fresh?: boolean;
+  }): Promise<any> => {
+    const rKey = `${params.src}|${params.id}|${params.preferSrc || ''}|${params.name.toLowerCase()}`;
+    const now = Date.now();
+    const hit = !params.fresh ? resolveFastCache.get(rKey) : undefined;
+    if (hit) {
+      const age = now - hit.at;
+      if (age < RESOLVE_FRESH_TTL) return hit.data;
+      if (age < RESOLVE_STALE_TTL) {
+        if (!resolveInflight.has(rKey)) {
+          const bg = resolveUniversalMedia(params)
+            .then((val) => {
+              if (val?.ok) resolveFastCache.set(rKey, { at: Date.now(), data: val });
+              return val;
+            })
+            .catch(() => hit.data)
+            .finally(() => resolveInflight.delete(rKey));
+          resolveInflight.set(rKey, bg);
+        }
+        return hit.data;
+      }
+    }
+    const existing = resolveInflight.get(rKey);
+    if (existing) return existing;
+    const p = resolveUniversalMedia(params)
+      .then((val) => {
+        if (val?.ok) {
+          resolveFastCache.set(rKey, { at: Date.now(), data: val });
+          if (resolveFastCache.size > 400) {
+            for (const k of [...resolveFastCache.keys()].slice(0, 100)) resolveFastCache.delete(k);
+          }
+        }
+        return val;
+      })
+      .finally(() => resolveInflight.delete(rKey));
+    resolveInflight.set(rKey, p);
+    return p;
+  };
 
   app.get('/api/u/resolve', apiRateLimit, async (req, res) => {
     const t0 = Date.now();
@@ -560,11 +1069,15 @@ async function startServer() {
     const year = String(req.query.year || '');
     const kind = String(req.query.kind || 'movie') as 'movie' | 'series' | 'anime';
     const preferSrc = req.query.preferSrc ? (String(req.query.preferSrc) as ServerId) : undefined;
-    const result = await resolveUniversalMedia({ src, id, name, year, kind, preferSrc });
+    const fresh = req.query.fresh === '1';
+    const result = await getCachedResolve({ src, id, name, year, kind, preferSrc, fresh });
     recordApiUsage(auth.id, '/api/u/resolve', `src=${src}&id=${id}`, result.ok ? 200 : 404, Date.now() - t0);
-    res.status(result.ok ? 200 : 404).json(result);
+    res.setHeader('Cache-Control', 'private, max-age=90, stale-while-revalidate=600');
+    res.status(result.ok ? 200 : 404).json(applyPlayerLockToMedia(result, getOriginBase(req)));
   });
 
+  const episodeFastCache = new Map<string, { at: number; data: any }>();
+  const episodeInflight = new Map<string, Promise<any>>();
   app.get('/api/u/episode', apiRateLimit, async (req, res) => {
     const t0 = Date.now();
     const auth = validateApiKeyIfRequired(req, { allowSameOriginPortal: true });
@@ -580,9 +1093,74 @@ async function startServer() {
     const name = String(req.query.name || '');
     const year = String(req.query.year || '');
     const kind = String(req.query.kind || 'series') as 'movie' | 'series' | 'anime';
-    const result = await resolveUniversalEpisode({ src, id, se, ep, name, year, kind });
+    const fresh = req.query.fresh === '1';
+    const eKey = `${src}|${id}|${se}|${ep}|${name.toLowerCase()}`;
+    const now = Date.now();
+    const hit = !fresh ? episodeFastCache.get(eKey) : undefined;
+    let result: any;
+    if (hit && now - hit.at < RESOLVE_FRESH_TTL) {
+      result = hit.data;
+    } else if (hit && now - hit.at < RESOLVE_STALE_TTL) {
+      result = hit.data;
+      if (!episodeInflight.has(eKey)) {
+        const bg = resolveUniversalEpisode({ src, id, se, ep, name, year, kind })
+          .then((val) => {
+            if (val?.ok) episodeFastCache.set(eKey, { at: Date.now(), data: val });
+            return val;
+          })
+          .catch(() => hit.data)
+          .finally(() => episodeInflight.delete(eKey));
+        episodeInflight.set(eKey, bg);
+      }
+    } else {
+      const existing = episodeInflight.get(eKey);
+      if (existing) {
+        result = await existing;
+      } else {
+        const p = resolveUniversalEpisode({ src, id, se, ep, name, year, kind })
+          .then((val) => {
+            if (val?.ok) {
+              episodeFastCache.set(eKey, { at: Date.now(), data: val });
+              if (episodeFastCache.size > 500) {
+                for (const k of [...episodeFastCache.keys()].slice(0, 120)) episodeFastCache.delete(k);
+              }
+            }
+            return val;
+          })
+          .finally(() => episodeInflight.delete(eKey));
+        episodeInflight.set(eKey, p);
+        result = await p;
+      }
+    }
     recordApiUsage(auth.id, '/api/u/episode', `src=${src}&id=${id}&se=${se}&ep=${ep}`, result.ok ? 200 : 400, Date.now() - t0);
-    res.status(result.ok ? 200 : 400).json(result);
+    const originBase = getOriginBase(req);
+    const cfg = getEffectiveRemoteConfig(originBase);
+    const watchQs = new URLSearchParams({ src, id, se: String(se), ep: String(ep) });
+    if (name) watchQs.set('name', name);
+    const watchUrl = `${originBase}/watch?${watchQs.toString()}`;
+    const locked = result.ok
+      ? (() => {
+          const lockEnabled = Boolean(cfg.player.lockToMyPlayer);
+          const lockedStreams = (result.episode?.streams || []).map((s: any) =>
+            lockStreamOption(s, originBase, watchUrl, lockEnabled)
+          );
+          const lockedBest = result.episode?.bestStream
+            ? lockStreamOption(result.episode.bestStream, originBase, watchUrl, lockEnabled)
+            : null;
+          return {
+            ...result,
+            playerUrl: watchUrl,
+            playerLocked: lockEnabled,
+            episode: {
+              ...result.episode,
+              bestStream: lockedBest,
+              streams: lockedStreams,
+            },
+          };
+        })()
+      : result;
+    res.setHeader('Cache-Control', 'private, max-age=90, stale-while-revalidate=600');
+    res.status(result.ok ? 200 : 400).json(locked);
   });
 
   app.get('/api/u/servers', apiRateLimit, async (req, res) => {
@@ -635,7 +1213,11 @@ async function startServer() {
       res.status(result.code === 'NOT_FOUND' ? 404 : 403).json(result);
       return;
     }
-    res.json(result);
+    const originBase = getOriginBase(req);
+    res.json({
+      ...result,
+      media: result.media ? applyPlayerLockToMedia(result.media, originBase) : result.media,
+    });
   });
 
   function buildBrandedDownloadFilename(params: {
@@ -646,7 +1228,13 @@ async function startServer() {
     episode?: number;
     contentType?: string;
     url: string;
+    brand?: string;
   }): { ascii: string; utf8: string } {
+    const rawBrand = String(params.brand || getStoredRemoteConfig().player?.brandName || 'Cinedor')
+      .replace(/[\x00-\x1f\r\n"/\\<>:*?|;]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .slice(0, 32) || 'Cinedor';
     const rawTitle =
       String(params.title || 'Media')
         .replace(/\|.*$/g, '')
@@ -681,17 +1269,18 @@ async function startServer() {
         ? 'webm'
         : 'mp4';
 
-    const utf8 = `Cinedor - ${rawTitle}${epTag}${qTag}.${ext}`
+    const utf8 = `${rawBrand} - ${rawTitle}${epTag}${qTag}.${ext}`
       .replace(/[\x00-\x1f\r\n"/\\<>:*?|;]+/g, '')
       .replace(/\s{2,}/g, ' ')
       .trim();
+    const asciiBrand = rawBrand.replace(/[^\x20-\x7E]/g, '').trim() || 'Cinedor';
     const asciiBase = utf8
       .replace(/[^\x20-\x7E]/g, '')
       .replace(/\s{2,}/g, ' ')
       .trim();
     const ascii =
-      asciiBase.startsWith('Cinedor - .') || asciiBase.length < 14
-        ? `Cinedor - Video${epTag}${qTag}.${ext}`.replace(/[^\x20-\x7E]/g, '')
+      asciiBase.startsWith(`${asciiBrand} - .`) || asciiBase.length < asciiBrand.length + 7
+        ? `${asciiBrand} - Video${epTag}${qTag}.${ext}`.replace(/[^\x20-\x7E]/g, '')
         : asciiBase;
     return { ascii, utf8 };
   }
@@ -1120,6 +1709,29 @@ async function startServer() {
     res.json({ ok: true, errorLogs, requestLogs });
   });
 
+  app.get('/api/admin/config', requireAdmin, (req, res) => {
+    const stored = getStoredRemoteConfig();
+    const effective = getEffectiveRemoteConfig(getOriginBase(req));
+    res.json({ ok: true, config: stored, effective });
+  });
+
+  app.post('/api/admin/config', requireAdmin, (req, res) => {
+    const raw = req.body?.config ?? req.body;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      res.status(400).json({ ok: false, error: 'Config payload must be a JSON object' });
+      return;
+    }
+    const saved = saveRemoteConfig(raw);
+    const effective = getEffectiveRemoteConfig(getOriginBase(req));
+    res.json({ ok: true, config: saved, effective });
+  });
+
+  app.post('/api/admin/config/reset', requireAdmin, (req, res) => {
+    const saved = resetRemoteConfig();
+    const effective = getEffectiveRemoteConfig(getOriginBase(req));
+    res.json({ ok: true, config: saved, effective });
+  });
+
   app.post('/api/admin/settings', requireAdmin, (req, res) => {
     const allowed = ['require_key', 'require_token', 'api_off', 'rate', 'default_link_ttl_sec'];
     const body = req.body || {};
@@ -1163,6 +1775,42 @@ async function startServer() {
     });
   });
 
+  // Dynamic Custom Remote Config JSON Path (e.g. /cinedor.json, /my-app.json)
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'OPTIONS') {
+      next();
+      return;
+    }
+    const reqPath = (req.path || '/').replace(/\/+$/, '') || '/';
+    if (
+      reqPath === '/' ||
+      reqPath.startsWith('/api/') ||
+      reqPath.startsWith('/admin') ||
+      reqPath.startsWith('/d/') ||
+      reqPath.startsWith('/watch') ||
+      reqPath.startsWith('/src/') ||
+      reqPath.startsWith('/assets/') ||
+      reqPath.startsWith('/@')
+    ) {
+      next();
+      return;
+    }
+    const stored = getStoredRemoteConfig();
+    const customPath = sanitizeCustomConfigPath(stored.customConfigPath, '/cinedor.json');
+    if (customPath && reqPath === customPath) {
+      applyPublicCors(req, res);
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+      const cfg = getEffectiveRemoteConfig(getOriginBase(req));
+      res.setHeader('Cache-Control', req.query.fresh === '1' ? 'no-store' : 'public, max-age=60, stale-while-revalidate=300');
+      res.json({ ok: true, ...cfg });
+      return;
+    }
+    next();
+  });
+
   // ==================================================================================
   // Vite Middleware (Dev) or Static Assets (Prod) + SPA Fallback
   // ==================================================================================
@@ -1182,6 +1830,33 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`CINEDOR Universal Download Management System running on http://0.0.0.0:${PORT}`);
+
+    // Background cache pre-warmer: zero cold start for home, top categories, server health, and spotlight titles
+    const runWarm = async () => {
+      try {
+        const { homeItems } = await prewarmEngineCaches();
+        const topItems = homeItems.slice(0, 3);
+        for (const it of topItems) {
+          if (it?.src && it?.id) {
+            getCachedResolve({
+              src: it.src as ServerId,
+              id: it.id,
+              name: it.name || it.title || '',
+              year: it.year || '',
+              kind: (it.kind || 'movie') as 'movie' | 'series' | 'anime',
+            }).catch(() => {});
+          }
+        }
+        const recs = getCachedServerRecords();
+        if (!recs.length || recs.every((r) => r.last_checked_at === 0)) {
+          probeAllServers().catch(() => {});
+        }
+      } catch {
+        // non-blocking warm-up
+      }
+    };
+    setTimeout(runWarm, 2500);
+    setInterval(runWarm, 8 * 60 * 1000).unref();
   });
 }
 

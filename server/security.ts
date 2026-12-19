@@ -183,3 +183,23 @@ export function verifyDownloadLinkToken(params: {
   });
   return sameText(params.token, expected);
 }
+
+// ---------- Stream Player Token Sign & Verify (Player-Only Lock) ----------
+export function signStreamProxyToken(rawUrl: string, src: string, expMs: number): string {
+  const payload = `${expMs}.${String(src || '').toLowerCase()}.${rawUrl}`;
+  return hmacSign(payload, 'stream_player');
+}
+
+export function verifyStreamProxyToken(
+  rawUrl: string,
+  src: string,
+  expRaw: string,
+  sig: string
+): boolean {
+  if (!expRaw || !sig) return false;
+  const expMs = Number(expRaw);
+  if (!Number.isFinite(expMs) || expMs < Date.now()) return false;
+  const expected = signStreamProxyToken(rawUrl, src, expMs);
+  return sameText(sig, expected);
+}
+
