@@ -93,14 +93,18 @@ X-Api-Key: cd_xxxxxxxxxxxxxxxx
 
 এতেই হোম, সার্চ, প্লেয়ার, সিজন-এপিসোড আর ডাউনলোড সব চলবে।
 
+### সবচেয়ে সহজ: Admin-এর "Website setup" ট্যাব
+1. Admin খুলে **Website setup** ট্যাবে যাও।
+2. সাইটের ঠিকানা দাও, তারপর **Make my setup** চাপো। চাবি নিজেই তৈরি হবে, আর শুধু তোমার সাইটে চলবে।
+3. **Step 1**-এর কোড সাইটে একবার বসাও। কোনো ফাইল আপলোড করতে হবে না।
+4. **Step 2**-এ মুভির নাম লিখলে লাইন তৈরি হবে। সেটা প্রতিটা পোস্টে বসাও।
+
 ### সাইট আগে থেকেই আছে, শুধু Watch আর Download বাটন লাগবে
-1. `examples/cinedor-links.js` ফাইলটা সাইটে আপলোড করো।
-2. সাইটের নিচে (`</body>`-এর আগে) একবার এটা বসাও:
+1. সাইটের নিচে (`</body>`-এর আগে) একবার এটা বসাও। ফাইল আপলোড লাগবে না:
    ```html
-   <script src="/cinedor-links.js"
-           data-api="https://official.cinedor-api.workers.dev"
-           data-key="cd_xxxxxxxx"></script>
+   <script src="https://official.cinedor-api.workers.dev/links.js" data-key="cd_xxxxxxxx"></script>
    ```
+2. (ঐচ্ছিক) চাইলে `examples/cinedor-links.js` নিজের সাইটে রেখেও চালাতে পারো, তখন `data-api="https://official.cinedor-api.workers.dev"` জুড়ে দিতে হবে।
 3. প্রতিটা মুভির পোস্টে যেখানে বাটন চাও, সেখানে এক লাইন বসাও:
    ```html
    <div class="cinedor-links" data-title="Avatar" data-year="2009"></div>

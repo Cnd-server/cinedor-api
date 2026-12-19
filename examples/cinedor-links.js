@@ -3,9 +3,10 @@
  *
  * Use:
  *   <div class="cinedor-links" data-title="Avatar" data-year="2009"></div>
- *   <script src="cinedor-links.js"
- *           data-api="https://official.cinedor-api.workers.dev"
- *           data-key="YOUR_API_KEY"></script>
+ *   <script src="https://official.cinedor-api.workers.dev/links.js" data-key="YOUR_API_KEY"></script>
+ *
+ * (Loaded from the API itself it needs no data-api. A copy on your own site needs
+ *  data-api="https://official.cinedor-api.workers.dev".)
  *
  * Box options (data-...):
  *   data-title   name of the movie or series (needed, unless src + id are given)
@@ -18,7 +19,8 @@
 (function () {
   "use strict";
   var me = document.currentScript || (function () { var s = document.getElementsByTagName("script"); return s[s.length - 1]; })();
-  var API = String((me && me.getAttribute("data-api")) || "https://official.cinedor-api.workers.dev").replace(/\/+$/, "");
+  var fromSrc = ""; try { fromSrc = me && me.src ? new URL(me.src).origin : ""; } catch (e) {}
+  var API = String((me && me.getAttribute("data-api")) || fromSrc || "https://official.cinedor-api.workers.dev").replace(/\/+$/, "");
   var KEY = String((me && me.getAttribute("data-key")) || "");
 
   var css = ".cdl{font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:inherit;margin:12px 0}" +
