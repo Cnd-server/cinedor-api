@@ -18,7 +18,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "2.7.2";
+const VERSION = "2.7.3";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -496,6 +496,14 @@ function needsDownloadTrim(src, target) {
   return s === "s2" || s === "s4" || TRIM_HOSTS.test(String(target || ""));
 }
 const trimMem = new Map();
+// A "free" box inside moov saying the file is already trimmed, so nothing cuts it twice.
+const TRIM_MARK = new Uint8Array([0, 0, 0, 20, 102, 114, 101, 101, ...Array.from("CINEDOR-TRIM", (c) => c.charCodeAt(0))]);
+function hasTrimMark(u8) {
+  for (let i = 0; i + 16 <= u8.length; i++) {
+    if (u8[i] === 67 && u8[i + 1] === 73 && u8[i + 2] === 78 && u8[i + 3] === 69 && u8[i + 4] === 68 && u8[i + 7] === 45 && u8[i + 8] === 84 && u8[i + 11] === 77) return true;
+  }
+  return false;
+}
 
 function mp4Boxes(u8, from, to) {
   const out = [];
@@ -602,6 +610,7 @@ function mp4TrimMoov(moov, moovEnd, delta0) {
     trakCount++;
   }
   if (!trakCount) return null;
+  parts.push(TRIM_MARK); // tells the app (and a second pass) that this file is already cut
   // sizes do not change when chunk offsets are edited, so the new moov size is known now
   const size = (x) => (Array.isArray(x) ? 8 + x.reduce((a, y) => a + y.length, 0) : x.length);
   const newLen = 8 + parts.reduce((a, x) => a + size(x), 0);
@@ -675,6 +684,7 @@ async function trimPlan(target, headers) {
   const moovBytes = moovEnd <= first.bytes.length ? first.bytes.slice(moovStart, moovEnd) : (await rangeGet(target, headers, moovStart, moovEnd - 1) || {}).bytes;
   if (!moovBytes || moovBytes.length !== moovEnd - moovStart) return null;
   if (new DataView(moovBytes.buffer, moovBytes.byteOffset).getUint32(0) === 1) return null; // 64-bit moov header: leave it
+  if (hasTrimMark(moovBytes)) return null; // already cut
   const moov = mp4TrimMoov(moovBytes, moovEnd, 0);
   if (!moov) return null;
   const plan = { total, moovStart, moovEnd, moov };
