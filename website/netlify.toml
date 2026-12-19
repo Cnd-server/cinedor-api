@@ -1,0 +1,34 @@
+# Cinedor website on Netlify. Publish this folder as it is (no build step).
+[build]
+  publish = "."
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "no-referrer"
+    X-Frame-Options = "SAMEORIGIN"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+    Strict-Transport-Security = "max-age=31536000"
+    Content-Security-Policy = "frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
+    Cross-Origin-Opener-Policy = "same-origin"
+
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=604800"
+
+[[redirects]]
+  from = "/app.apk"
+  to = "https://github.com/bayzid-90/Cinedor/releases/latest/download/Cinedor.apk"
+  status = 302
+
+[[redirects]]
+  from = "/tv.apk"
+  to = "https://github.com/bayzid-90/Cinedor/releases/download/tv-latest/CinedorTV.apk"
+  status = 302
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

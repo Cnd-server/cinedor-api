@@ -1,0 +1,10 @@
+# Short app links: the APK downloads straight away, no GitHub page in between.
+/app.apk    https://github.com/bayzid-90/Cinedor/releases/latest/download/Cinedor.apk    302
+/tv.apk     https://github.com/bayzid-90/Cinedor/releases/download/tv-latest/CinedorTV.apk    302
+# Rtally (the embed server) lets no other site read its pages, so Netlify reads them for us
+# (titles and player links only; the videos play from the players' own sites).
+/rt/*       https://rtally.site/:splat    200
+# vixsrc's list of titles (numbers only) and IMDb's search, read the same way (no videos).
+/vx/*       https://vixsrc.to/api/:splat    200
+/imdb/*     https://v3.sg.media-imdb.com/suggestion/:splat    200
+/*    /index.html   200

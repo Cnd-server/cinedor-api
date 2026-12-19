@@ -1,0 +1,33 @@
+CINEDOR ওয়েবসাইট — API সেটাপ (৩টা ধাপ)
+
+১) Cloudflare এ নতুন Worker কোড (version 3.0.0) বসাও, Deploy দাও।
+
+২) Admin প্যানেল → API keys → নতুন key বানাও:
+   - Name: Website
+   - Only these websites: তোমার সাইটের ঠিকানা, যেমন https://tomar-site.netlify.app
+     (নিজের ডোমেইন থাকলে সেটাও কমা দিয়ে লেখো, যেমন https://cinedor.com,https://www.cinedor.com)
+   - key টা কপি করো (cd_ দিয়ে শুরু)
+
+৩) index.html খুলে এই লাইনে key বসাও:
+   window.CINEDOR_API = { url: "https://official.cinedor-api.workers.dev", key: "PASTE_YOUR_WEBSITE_KEY_HERE" };
+   তারপর পুরো ফোল্ডার Netlify তে আপলোড করো।
+
+কী বদলাইছে:
+- Watch Now চাপলে তোমার API এর Cinedor Player খোলে (অন্য সাইটে এই প্লেয়ার খুলবে না)।
+- Download চাপলে Cinedor Download পেজ খোলে, ফাইলের নাম Cinedor থাকে।
+- পেজে কোনো আসল ভিডিও লিংক থাকে না, সব লিংক তালা দেওয়া (encrypted), ৩ ঘণ্টা পরে বাতিল।
+- Admin → Protection → "Links only work on the viewer's device" অন করলে লিংক শুধু যে দেখতেছে তার ডিভাইসে চলবে।
+
+বাকি সব আগের মতো: হোম, সার্চ, ক্যাটাগরি, Live TV, My List, title edits, 18+ ফিল্টার।
+API তে কোনো টাইটেল না পাইলে আগের মতো অন্য embed প্লেয়ার (rtally/vixsrc) চেষ্টা করে।
+
+Cinedor 7 (MovieDokan + EXdokan 18+):
+- হোমে "Latest Updates" আর "New on Cinedor 7" এ S7 এর নতুন টাইটেল আসে (18+ হোমে আসে না)।
+- Movies, Series, Latest পেজ আর সার্চে S7 আসে।
+- 18+ পেজে EXdokan এর টাইটেল আসে (আগে বয়স নিশ্চিত করতে হয়)।
+- S7 এর জন্য Worker 3.1.0 লাগবে, আর index.html এ website key বসানো থাকতে হবে।
+
+GitHub থেকে Netlify তে:
+- Netlify → Add new site → Import from GitHub → Cnd-server/cinedor-api
+- Base directory: website   ·   Build command: (খালি)   ·   Publish directory: website
+- এরপর GitHub এ website ফোল্ডারে কিছু বদলাইলে Netlify নিজে থেকে আপডেট হবে।
