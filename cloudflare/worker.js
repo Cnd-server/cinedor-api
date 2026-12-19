@@ -499,7 +499,7 @@ const trimMem = new Map();
 // A "free" box inside moov saying the file is already trimmed, so nothing cuts it twice.
 const TRIM_MARK = new Uint8Array([0, 0, 0, 20, 102, 114, 101, 101, ...Array.from("CINEDOR-TRIM", (c) => c.charCodeAt(0))]);
 function hasTrimMark(u8) {
-  for (let i = 0; i + 16 <= u8.length; i++) {
+  for (let i = 0; i + 12 <= u8.length; i++) {
     if (u8[i] === 67 && u8[i + 1] === 73 && u8[i + 2] === 78 && u8[i + 3] === 69 && u8[i + 4] === 68 && u8[i + 7] === 45 && u8[i + 8] === 84 && u8[i + 11] === 77) return true;
   }
   return false;
