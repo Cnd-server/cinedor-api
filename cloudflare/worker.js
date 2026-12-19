@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.2.2";
+const VERSION = "3.2.3";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -880,6 +880,10 @@ async function handleLinkGo(q, cors, ctx, request) {
       ? await s1FetchFile(finalTarget, { method: isHead ? "HEAD" : "GET", headers: upHeaders })
       : await fetch(finalTarget, { method: isHead ? "HEAD" : "GET", headers: upHeaders, redirect: "follow" });
     const ct = String(upRes.headers.get("Content-Type") || "").toLowerCase();
+    // A stream list (HLS) or a picture is not a video file: send nothing, so the page that asked stays as it is.
+    if (upRes.ok && (ct.includes("mpegurl") || ct.startsWith("image/"))) {
+      return new Response(null, { status: 204, headers: { ...cors, "X-Cinedor-Note": "This copy can only be watched online" } });
+    }
     if (!upRes.ok || ct.includes("text/html") || ct.includes("application/xhtml+xml")) {
       if (!isHead) recordClick();
       return Response.redirect(finalTarget, 302);
@@ -1863,7 +1867,9 @@ function addS2StreamList(list, downloadOptions, streamOptions, se, ep, itemLang 
     const lang = st.lang || st.language || itemLang || "";
     const isDownloadCdn = /fsl-cdn\.[^/]+\/d\//i.test(u) || /\/d\/[^/]+\.[A-Za-z0-9]{3,5}(\?|$)/.test(u);
     const isMkv = /\.mkv(\?|$)/i.test(u) || /\bmkv\b|matroska/i.test(String(st.type || st.format || "")) || isDownloadCdn;
-    if (/\.m3u8(\?|$)/i.test(u) && !isDownloadCdn) {
+    // "Auto" on MovieLinkBD is an HLS list dressed up as a picture (image/jpeg): it plays, but it is not a file to save.
+    const hlsLike = /\.m3u8(\?|$)/i.test(u) || /hls|m3u8|mpegurl/i.test(String(st.type || st.format || "")) || /^auto$/i.test(String(q).trim());
+    if (hlsLike && !isDownloadCdn) {
       streamOptions.push({ id: `s2_st_${se || 0}_${ep || 0}_${streamOptions.length}`, src: "s2", serverName: SERVER_NAMES.s2, label: q + " HLS Stream", type: "hls", quality: q, language: lang, url: u, season: se, episode: ep });
     } else {
       if (!isMkv) {
