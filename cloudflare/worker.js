@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.1.0";
+const VERSION = "3.1.1";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -128,6 +128,14 @@ async function serve(request, url, route, ctx) {
     return out(await handleStreamProxy(request, url, cors0));
   }
   if (SET.api_off === "1") return out(json({ ok: false, error: "The API is paused" }, 503, cors0));
+
+  // The Download button on the /d page is a plain browser click, so it cannot send X-Api-Key.
+  // The link itself is signed (id + token, checked in handleLinkGo), so it needs no key.
+  if (route === "/links/go" && (request.method === "GET" || request.method === "HEAD")) {
+    const gip = request.headers.get("CF-Connecting-IP") || "0";
+    if (!rateOk(gip + "|go", 60)) return out(json({ ok: false, error: "Too many requests, wait a minute" }, 429, { ...cors0, "Retry-After": "60" }));
+    return out(await handleLinkGo(url.searchParams, cors0, ctx, request), { id: "link" });
+  }
 
   const who = await checkKey(request.headers.get("X-Api-Key") || "", origin);
   const cors = corsHeaders(origin, who);
