@@ -18,7 +18,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "2.6.4";
+const VERSION = "2.6.5";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -2579,7 +2579,7 @@ select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;bo
     if(!st) return;
     cur = st;
     if(hls){ hls.destroy(); hls = null; }
-    const alreadyProxied = /\/stream\?/i.test(st.url);
+    const alreadyProxied = /\\/stream\\?/i.test(st.url);
     const u = alreadyProxied ? st.url : (useProxy ? '/stream?url=' + encodeURIComponent(st.url) + '&src=' + encodeURIComponent(st.src || '') : st.url);
     const isHls = st.type === 'hls' || /\\.m3u8(\\?|$)/i.test(st.url);
     if(isHls && window.Hls && Hls.isSupported()){
