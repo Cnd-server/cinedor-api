@@ -62,7 +62,7 @@ export function playerUrl(it, se, ep) {
 // A Cinedor download page for the title: the files on it carry the Cinedor name.
 // One page is made per title and kept for 6 hours on this device.
 export async function downloadPage(it) {
-  const k = "cd_dlpage:" + it.src + ":" + (it.path || it.id);
+  const k = "cd_dlpage2:" + it.src + ":" + (it.path || it.id);
   try {
     const old = JSON.parse(localStorage.getItem(k) || "null");
     if (old && old.url && old.until > Date.now() + 10 * 60000) return old.url;
