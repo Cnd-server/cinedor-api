@@ -18,7 +18,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "2.7.0";
+const VERSION = "2.7.1";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -2585,9 +2585,31 @@ select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;bo
   const v = document.getElementById('v'), q = document.getElementById('q'), dl = document.getElementById('dl'), msg = document.getElementById('msg'), titleEl = document.getElementById('title');
   const proxyMode = ${JSON.stringify(cfg.player.proxyMode || "auto")};
   let streams = [], cur = null, hls = null, triedProxy = false;
+  // Videos from MovieLinkBD (S2) and MovieNestBD (S4) start with their own sound: keep the first 3.5 s silent.
+  const MUTE_SEC = 3.5;
+  let muteIntro = false, forcing = false, userMuted = v.muted;
+  function needsIntroMute(st){
+    if(!st) return false;
+    const s = String(st.src || '').toLowerCase();
+    let u = String(st.url || ''); try { u = decodeURIComponent(u); } catch (e) {}
+    return s === 's2' || s === 's4' || /movielinkbd|movienestbd/i.test(u);
+  }
+  function applyIntroMute(){
+    if(!muteIntro) return;
+    if(v.currentTime < MUTE_SEC){ if(!v.muted){ forcing = true; v.muted = true; } }
+    else if(forcing){ forcing = false; v.muted = userMuted; }
+  }
+  ['loadedmetadata','play','playing','seeking','seeked','timeupdate'].forEach(function(ev){ v.addEventListener(ev, applyIntroMute); });
+  v.addEventListener('volumechange', function(){
+    if(muteIntro && v.currentTime < MUTE_SEC){ if(!v.muted){ userMuted = false; forcing = true; v.muted = true; } }
+    else if(!forcing){ userMuted = v.muted; }
+  });
   function loadStream(st, useProxy){
     if(!st) return;
     cur = st;
+    muteIntro = needsIntroMute(st);
+    if(muteIntro){ if(!v.muted){ forcing = true; v.muted = true; } }
+    else if(forcing){ forcing = false; v.muted = userMuted; }
     if(hls){ hls.destroy(); hls = null; }
     const alreadyProxied = /\\/stream\\?/i.test(st.url);
     const u = alreadyProxied ? st.url : (useProxy ? '/stream?url=' + encodeURIComponent(st.url) + '&src=' + encodeURIComponent(st.src || '') : st.url);
