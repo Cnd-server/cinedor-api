@@ -28,6 +28,28 @@ module.exports = async (req, res) => {
   if (q.get("ping") === "1") return send(res, 200, { ok: true, relay: "cinedor", keySet: key.length >= 16 });
   if (key.length < 16) return send(res, 500, { ok: false, error: "RELAY_KEY is not set on Vercel (it needs at least 16 characters)" });
   if (!sameKey(req.headers["x-relay-key"], key)) return send(res, 401, { ok: false, error: "Wrong relay key" });
+  // Video check for the CINEDOR admin: can Vercel open a MovieBox file? (only the first 2 bytes)
+  const probe = q.get("probe") || "";
+  if (probe) {
+    let host = "";
+    try { const u = new URL(probe); if (u.protocol === "https:") host = u.hostname; } catch {}
+    if (!/(^|\.)(hakunaymatata|aoneroom)\.com$/i.test(host)) return send(res, 400, { ok: false, error: "Only MovieBox files" });
+    const refs = ["https://moviebox01.com/", "https://fmoviesunblocked.net/", "https://h5.aoneroom.com/", "https://moviebox.ph/", ""];
+    const results = await Promise.all(refs.map(async (ref) => {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 7000);
+      try {
+        const h = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", Range: "bytes=0-1" };
+        if (ref) h.Referer = ref;
+        const r = await fetch(probe, { headers: h, signal: ctl.signal, redirect: "follow" });
+        if (r.body) await r.body.cancel().catch(() => {});
+        return { referer: ref || "(none)", status: r.status };
+      } catch (e) {
+        return { referer: ref || "(none)", status: 0 };
+      } finally { clearTimeout(t); }
+    }));
+    return send(res, 200, { ok: true, results });
+  }
   const p = q.get("p") || "";
   if (!PATH_RE.test(p) || p.includes("..")) return send(res, 400, { ok: false, error: "Path not allowed" });
   const method = req.method === "POST" ? "POST" : "GET";
