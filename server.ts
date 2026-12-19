@@ -1006,8 +1006,38 @@ async function startServer() {
 
   const resolveFastCache = new Map<string, { at: number; data: any }>();
   const resolveInflight = new Map<string, Promise<any>>();
-  const RESOLVE_FRESH_TTL = 10 * 60 * 1000;
-  const RESOLVE_STALE_TTL = 2 * 60 * 60 * 1000;
+  const RESOLVE_FRESH_TTL = 5 * 60 * 1000;
+  const RESOLVE_STALE_TTL = 25 * 60 * 1000;
+
+  // Detect signed MovieBox (S1) URLs whose ?t= timestamp is older than 20 minutes
+  const hasStaleS1Signature = (payload: any): boolean => {
+    const cutoffSec = Math.floor(Date.now() / 1000) - 20 * 60;
+    const lists = [
+      payload?.streamOptions,
+      payload?.streams,
+      payload?.episode?.streams,
+      payload?.downloadOptions,
+    ];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        const raw = String(entry?.url || '');
+        if (!raw || entry?.src !== 's1') continue;
+        let checkUrl = raw;
+        try {
+          if (raw.includes('/stream?')) {
+            const parsed = new URL(raw, 'http://localhost');
+            checkUrl = parsed.searchParams.get('url') || raw;
+          }
+        } catch {
+          // ignore
+        }
+        const m = checkUrl.match(/[?&]t=(\d{9,11})/);
+        if (m && Number(m[1]) < cutoffSec) return true;
+      }
+    }
+    return false;
+  };
 
   const getCachedResolve = async (params: {
     src: ServerId;
@@ -1021,7 +1051,7 @@ async function startServer() {
     const rKey = `${params.src}|${params.id}|${params.preferSrc || ''}|${params.name.toLowerCase()}`;
     const now = Date.now();
     const hit = !params.fresh ? resolveFastCache.get(rKey) : undefined;
-    if (hit) {
+    if (hit && !hasStaleS1Signature(hit.data)) {
       const age = now - hit.at;
       if (age < RESOLVE_FRESH_TTL) return hit.data;
       if (age < RESOLVE_STALE_TTL) {
@@ -1097,10 +1127,11 @@ async function startServer() {
     const eKey = `${src}|${id}|${se}|${ep}|${name.toLowerCase()}`;
     const now = Date.now();
     const hit = !fresh ? episodeFastCache.get(eKey) : undefined;
+    const hitValid = hit && !hasStaleS1Signature(hit.data);
     let result: any;
-    if (hit && now - hit.at < RESOLVE_FRESH_TTL) {
+    if (hitValid && now - hit.at < RESOLVE_FRESH_TTL) {
       result = hit.data;
-    } else if (hit && now - hit.at < RESOLVE_STALE_TTL) {
+    } else if (hitValid && now - hit.at < RESOLVE_STALE_TTL) {
       result = hit.data;
       if (!episodeInflight.has(eKey)) {
         const bg = resolveUniversalEpisode({ src, id, se, ep, name, year, kind })

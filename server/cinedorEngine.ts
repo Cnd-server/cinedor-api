@@ -449,7 +449,7 @@ export const s2Detail = (path: string): Promise<RawS2Detail | null> =>
 
 export async function s2Qualities(path: string, se: number, ep: number): Promise<RawS2Stream[]> {
   if (isOff('s2')) return [];
-  const res = await cached(`s2q_${path}_${se || 0}_${ep || 0}`, 10, async () => {
+  const res = await cached(`s2q_${path}_${se || 0}_${ep || 0}`, 5, async () => {
     const j = await getJson<{ streams?: RawS2Stream[] }>(
       `${ENV_CFG.S2_URL}/qualities?path=${enc(path)}${ep ? `&season=${se}&ep=${ep}` : ''}`,
       15000,
@@ -856,7 +856,7 @@ export async function s1Detail(rawId: string, targetSeason = 0, targetEp = 0): P
     .replace(/\/+$/, '');
   if (!detailPath) return null;
 
-  return cached(`s1d_${detailPath}_${targetSeason}_${targetEp}`, 15, async () => {
+  return cached(`s1d_${detailPath}_${targetSeason}_${targetEp}`, 6, async () => {
     const data = await mbFetch<{ subject?: MbSubjectRaw; resource?: { seasons?: MbSeasonRaw[] } }>(
       `/wefeed-h5api-bff/detail?detailPath=${enc(detailPath)}`,
       { refererPath: `/detail/${detailPath}`, ms: 10000, route: '/detail', itemId: detailPath }
