@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>CINEDOR চেক</title>
+<style>
+:root{color-scheme:dark;--bg:#0d0d12;--card:#17171f;--ink:#f2f2f5;--dim:#a3a3b2;--ok:#2ecc71;--bad:#ff4d5e;--warn:#ffb020;--red:#e50914}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,"Hind Siliguri",sans-serif}
+main{max-width:760px;margin:0 auto;padding:18px 14px 60px}
+h1{font-size:26px;margin:6px 0 4px}
+p.sub{color:var(--dim);margin:0 0 16px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+input{flex:1 1 220px;font-size:16px;padding:12px;border-radius:12px;border:1px solid #333;background:#101016;color:var(--ink)}
+button{font-size:16px;padding:12px 18px;border-radius:12px;border:0;background:var(--red);color:#fff;font-weight:700;min-height:44px}
+button.alt{background:#2a2a36}
+ol{list-style:none;padding:0;margin:14px 0}
+li{background:var(--card);border-radius:14px;padding:12px 14px;margin:8px 0;border-left:5px solid #444}
+li.ok{border-color:var(--ok)}li.bad{border-color:var(--bad)}li.warn{border-color:var(--warn)}
+li b{display:block}
+li small{color:var(--dim);display:block;overflow-wrap:anywhere}
+.fix{color:var(--warn);display:block;margin-top:4px}
+.box{background:var(--card);border-radius:14px;padding:12px;margin:12px 0}
+.frame{position:relative;padding-top:56.25%;background:#000;border-radius:10px;overflow:hidden}
+.frame iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+a{color:#ff8a94}
+</style>
+</head>
+<body>
+<main>
+<h1>CINEDOR সাইট চেক</h1>
+<p class="sub">এই পেজ তোর ফোন থেকে API, key, সার্ভার, ভিডিও আর ডাউনলোড একে একে চেক করে। সবুজ মানে ঠিক, লাল মানে সমস্যা, আর নিচে হলুদ লেখায় কী করতে হবে।</p>
+
+<div class="row">
+  <input id="q" value="avengers" aria-label="কোন মুভি দিয়ে চেক করবো">
+  <button id="go" type="button">চেক শুরু</button>
+</div>
+<ol id="out"></ol>
+<div class="box" id="playBox" hidden>
+  <b id="playTitle">প্লেয়ার টেস্ট</b>
+  <p class="sub" style="margin:4px 0 8px">ভিডিও চলে কিনা নিজে চাপ দিয়ে দেখ।</p>
+  <div class="frame"><iframe id="player" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="origin"></iframe></div>
+  <div class="row"><button class="alt" id="dlBtn" type="button">ডাউনলোড পেজ খুলে দেখ</button></div>
+</div>
+</main>
+<script>
+{
+  const out = document.getElementById("out");
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const add = (kind, title, detail, fix) => {
+    out.insertAdjacentHTML("beforeend", '<li class="' + kind + '"><b>' + (kind === "ok" ? "✔ " : kind === "bad" ? "✖ " : "! ") + esc(title) + "</b>" +
+      (detail ? "<small>" + esc(detail) + "</small>" : "") + (fix ? '<span class="fix">' + esc(fix) + "</span>" : "") + "</li>");
+  };
+  let API = "", KEY = "", found = null;
+
+  async function readConfig() {
+    // The same settings as the real site: read them from index.html.
+    const html = await fetch("/index.html", { cache: "no-store" }).then((r) => r.text());
+    const m = html.match(/window\.CINEDOR_API\s*=\s*\{[^}]*url:\s*"([^"]+)"[^}]*key:\s*"([^"]*)"/);
+    API = (m ? m[1] : "https://official.cinedor-api.workers.dev").replace(/\/+$/, "");
+    KEY = m && /^cd_[A-Za-z0-9]{8,}$/.test(m[2].trim()) ? m[2].trim() : "";
+  }
+  async function call(path, init = {}) {
+    const headers = { ...(init.headers || {}) };
+    if (KEY) headers["X-Api-Key"] = KEY;
+    const t0 = performance.now();
+    try {
+      const r = await fetch(API + path, { ...init, headers });
+      const j = await r.json().catch(() => null);
+      return { status: r.status, j, ms: Math.round(performance.now() - t0) };
+    } catch (e) {
+      return { status: 0, j: null, ms: Math.round(performance.now() - t0), err: String(e && e.message || e) };
+    }
+  }
+
+  async function run() {
+    out.innerHTML = "";
+    document.getElementById("playBox").hidden = true;
+    found = null;
+    await readConfig();
+    add("ok", "সাইটের ঠিকানা: " + location.origin, "API: " + API);
+    if (KEY) add("ok", "index.html এ website key বসানো আছে", KEY.slice(0, 6) + "…");
+    else add("warn", "index.html এ কোনো key নাই", "Admin এ \"Require API key\" অফ থাকলে চলবে।", "সুরক্ষার জন্য পরে Admin → API keys এ এই ঠিকানা দিয়ে key বানাই index.html এ বসাইস।");
+
+    // 1. Worker alive and new enough
+    const h = await call("/health");
+    if (!h.j || !h.j.ok) { add("bad", "API তে পৌঁছানো গেল না", h.err || "HTTP " + h.status, "Cloudflare এ Worker Deploy করা আছে কিনা দেখ, আর index.html এ url ঠিক আছে কিনা।"); return; }
+    const v = String(h.j.version || "?");
+    const newEnough = v.split(".").map(Number).reduce((a, n, i) => a + n * [10000, 100, 1][i], 0) >= 30100;
+    add(newEnough ? "ok" : "bad", "Worker version " + v, h.ms + " ms", newEnough ? "" : "নতুন worker.js (3.1.0) Cloudflare এ বসাই Deploy দে।");
+
+    // 2. Key / website check with a search
+    const q = document.getElementById("q").value.trim() || "avengers";
+    const s = await call("/search?q=" + encodeURIComponent(q));
+    if (s.status === 401) { add("bad", "API key চায়", (s.j && s.j.error) || "", "Admin → API keys এ \"Only these websites\" = " + location.origin + " দিয়ে key বানাই index.html এ বসা। অথবা Admin → Settings এ \"Require API key\" অফ কর।"); return; }
+    if (s.status === 403) { add("bad", "এই সাইটকে key টা মানতেছে না", (s.j && s.j.error) || "", "key এর \"Only these websites\" এ হুবহু লেখ: " + location.origin + " (শেষে / ছাড়া)।"); return; }
+    if (!s.j || !s.j.ok) { add("bad", "সার্চ কাজ করে নাই", s.err || ("HTTP " + s.status + " " + ((s.j && s.j.error) || "")), "উপরের লেখাটার স্ক্রিনশট দিস।"); return; }
+    const items = s.j.items || [];
+    const bySrc = {};
+    items.forEach((x) => { bySrc[x.src] = (bySrc[x.src] || 0) + 1; });
+    add(items.length ? "ok" : "bad", "সার্চ \"" + q + "\": " + items.length + " টা পাওয়া গেছে", Object.entries(bySrc).map(([k, n]) => k.toUpperCase() + ": " + n).join(" · ") + " · " + s.ms + " ms", items.length ? "" : "অন্য নাম দিয়ে চেক কর।");
+    if (!items.length) return;
+
+    // 3. Resolve titles until one plays
+    let tried = 0;
+    for (const it of items.filter((x) => x.kind === "movie").concat(items.filter((x) => x.kind !== "movie")).slice(0, 6)) {
+      tried++;
+      const r = await call("/u/resolve?src=" + encodeURIComponent(it.src) + "&id=" + encodeURIComponent(it.path || it.id) + "&name=" + encodeURIComponent(it.title || "") + "&year=" + encodeURIComponent(it.year || "") + "&kind=" + (it.kind === "movie" ? "movie" : "series"));
+      if (!r.j || !r.j.ok) { add("warn", it.title + " (" + String(it.src || "").toUpperCase() + "): ভিডিও খোঁজা গেল না", (r.j && r.j.error) || ("HTTP " + r.status)); continue; }
+      const st = (r.j.streamOptions || []).concat(...(r.j.episodes || []).map((e) => e.streams || []));
+      const dl = (r.j.downloadOptions || []).concat(...(r.j.episodes || []).map((e) => e.downloads || []));
+      const srcs = [...new Set(st.map((x) => String(x.src || "").toUpperCase()).filter(Boolean))].join(", ");
+      const realLink = JSON.stringify(r.j).match(/https?:\/\/(?!official\.cinedor|[^"]*workers\.dev\/(stream|watch))[^"]*\.(mp4|mkv|m3u8)/i);
+      if (!st.length && !dl.length) { add("warn", it.title + " (" + String(it.src || "").toUpperCase() + "): কোনো ভিডিও নাই", r.ms + " ms"); continue; }
+      add(st.length ? "ok" : "warn", it.title, "Stream: " + st.length + (srcs ? " (" + srcs + ")" : "") + " · Download: " + dl.length + " · " + r.ms + " ms");
+      if (KEY) add(realLink ? "bad" : "ok", realLink ? "আসল ভিডিও লিংক দেখা যাইতেছে" : "আসল ভিডিও লিংক লুকানো আছে", realLink ? realLink[0].slice(0, 80) : "সব লিংক তালা দেওয়া", realLink ? "key তে \"Only these websites\" দেওয়া আছে কিনা দেখ।" : "");
+      if (st.length || dl.length) { found = it; break; }
+    }
+    if (!found) { add("bad", tried + " টা টাইটেলের কোনোটাতেই ভিডিও পাওয়া যায় নাই", "", "Admin → Servers এ Test চাপ, কোন সার্ভার বন্ধ দেখ, স্ক্রিনশট দিস।"); return; }
+
+    // 4. Player in a frame (only allowed on your own sites)
+    const pu = API + "/watch?src=" + encodeURIComponent(found.src) + "&id=" + encodeURIComponent(found.path || found.id) + "&name=" + encodeURIComponent(found.title || "") + "&kind=" + (found.kind === "movie" ? "movie" : "series");
+    document.getElementById("playTitle").textContent = "প্লেয়ার টেস্ট: " + found.title;
+    document.getElementById("player").src = pu;
+    document.getElementById("playBox").hidden = false;
+    add("ok", "নিচে প্লেয়ার খুলছি", "প্লেয়ারের জায়গায় \"refused to connect\" আসলে key এর \"Only these websites\" এ " + location.origin + " দে।");
+  }
+
+  document.getElementById("dlBtn").onclick = async () => {
+    if (!found) return;
+    const win = window.open("about:blank", "_blank");
+    const r = await call("/links/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ src: found.src, externalId: found.path || found.id, title: found.title || "Cinedor", year: found.year || "", kind: found.kind === "movie" ? "movie" : "series", ttlSeconds: 3600 }) });
+    if (r.j && r.j.ok && r.j.link) { if (win) win.location.href = API + r.j.link.url; else location.href = API + r.j.link.url; add("ok", "ডাউনলোড পেজ বানানো গেছে", "নতুন ট্যাবে খুলছে"); }
+    else { if (win) win.close(); add("bad", "ডাউনলোড পেজ বানানো গেল না", (r.j && r.j.error) || ("HTTP " + r.status), "Cloudflare এ D1 database (DB) জোড়া আছে কিনা দেখ।"); }
+  };
+  document.getElementById("go").onclick = () => { run().catch((e) => add("bad", "চেক থেমে গেছে", String(e && e.message || e))); };
+  run().catch((e) => add("bad", "চেক থেমে গেছে", String(e && e.message || e)));
+}
+</script>
+</body>
+</html>
