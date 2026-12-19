@@ -18,7 +18,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "2.6.3";
+const VERSION = "2.6.4";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -2344,7 +2344,9 @@ async function applyWorkerPlayerLock(payload, originBase, epParams) {
   const srcId = (epParams && epParams.get("src")) || payload.resolvedSrc || payload.primarySrc || (payload.item && payload.item.src) || "";
   const itemId = (epParams && epParams.get("id")) || (payload.item && payload.item.id) || "";
   const name = (epParams && epParams.get("name")) || (payload.item && (payload.item.name || payload.item.title)) || "";
-  const watchUrl = originBase + "/watch?src=" + enc(srcId) + "&id=" + enc(itemId) + (name ? "&name=" + enc(name) : "");
+  const seP = epParams ? String(epParams.get("se") || "").replace(/\D/g, "") : "";
+  const epP = epParams ? String(epParams.get("ep") || "").replace(/\D/g, "") : "";
+  const watchUrl = originBase + "/watch?src=" + enc(srcId) + "&id=" + enc(itemId) + (name ? "&name=" + enc(name) : "") + (seP && epP ? "&se=" + seP + "&ep=" + epP : "");
   const lockSt = async (st) => {
     if (!st || !st.url) return st;
     const out = { ...st, playerUrl: watchUrl };
