@@ -93,6 +93,24 @@ X-Api-Key: cd_xxxxxxxxxxxxxxxx
 
 এতেই হোম, সার্চ, প্লেয়ার, সিজন-এপিসোড আর ডাউনলোড সব চলবে।
 
+### সাইট আগে থেকেই আছে, শুধু Watch আর Download বাটন লাগবে
+1. `examples/cinedor-links.js` ফাইলটা সাইটে আপলোড করো।
+2. সাইটের নিচে (`</body>`-এর আগে) একবার এটা বসাও:
+   ```html
+   <script src="/cinedor-links.js"
+           data-api="https://official.cinedor-api.workers.dev"
+           data-key="cd_xxxxxxxx"></script>
+   ```
+3. প্রতিটা মুভির পোস্টে যেখানে বাটন চাও, সেখানে এক লাইন বসাও:
+   ```html
+   <div class="cinedor-links" data-title="Avatar" data-year="2009"></div>
+   ```
+   সিরিজ হলে: `data-kind="series"` জুড়ে দাও। তাহলে Season আর Episode বাছাইয়ের ঘর আসবে।
+
+**অপশন:**
+- `data-player="popup"`: Watch চাপলে প্লেয়ার পেজের উপরে বড় করে খুলবে।
+- `data-lang="bn"`: ডাউনলোড পেজ বাংলায় খুলবে।
+
 ### নিজের সাইটে শুধু প্লেয়ার বসাতে চাইলে
 ```html
 <iframe
