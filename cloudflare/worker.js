@@ -18,7 +18,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "2.7.1";
+const VERSION = "2.7.2";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -485,6 +485,269 @@ function buildBrandedFilename(title, quality, format, season, episode, contentTy
   return { ascii, utf8 };
 }
 
+// ---------- Download trim: S2 (MovieLinkBD) and S4 (MovieNestBD) MP4 files start 3.5 s later ----------
+// No re-encoding: only the file's index (the moov box) is rewritten. Each track gets an edit list that
+// starts playback at 3.5 s, so players skip the source's sound at the start. Video data is streamed as is.
+// Anything that is not a plain MP4 (MKV, fragmented MP4, no Range support) is sent unchanged.
+const TRIM_SEC = 3.5;
+const TRIM_HOSTS = /movielinkbd|movienestbd/i;
+function needsDownloadTrim(src, target) {
+  const s = String(src || "").toLowerCase();
+  return s === "s2" || s === "s4" || TRIM_HOSTS.test(String(target || ""));
+}
+const trimMem = new Map();
+
+function mp4Boxes(u8, from, to) {
+  const out = [];
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let p = from;
+  while (p + 8 <= to) {
+    let size = dv.getUint32(p);
+    const type = String.fromCharCode(u8[p + 4], u8[p + 5], u8[p + 6], u8[p + 7]);
+    let hdr = 8;
+    if (size === 1) { if (p + 16 > to) break; size = Number(dv.getBigUint64(p + 8)); hdr = 16; }
+    else if (size === 0) size = to - p;
+    if (size < hdr || p + size > to) return null;
+    out.push({ type, start: p, hdr, end: p + size });
+    p += size;
+  }
+  return p === to ? out : null;
+}
+function mp4Box(type, payload) {
+  const b = new Uint8Array(8 + payload.length);
+  new DataView(b.buffer).setUint32(0, b.length);
+  for (let i = 0; i < 4; i++) b[4 + i] = type.charCodeAt(i);
+  b.set(payload, 8);
+  return b;
+}
+function mp4Join(parts) {
+  const n = parts.reduce((a, x) => a + x.length, 0), out = new Uint8Array(n);
+  let o = 0; for (const x of parts) { out.set(x, o); o += x.length; }
+  return out;
+}
+// Reads a time field (32 or 64 bit) and writes it back.
+const tGet = (dv, off, v1) => (v1 ? Number(dv.getBigUint64(off)) : dv.getUint32(off));
+const tSet = (dv, off, v1, val) => { val = Math.max(0, Math.round(val)); if (v1) dv.setBigUint64(off, BigInt(val)); else dv.setUint32(off, Math.min(val, 0xffffffff)); };
+
+// Returns the new moov bytes, or null when this file cannot be trimmed safely.
+function mp4TrimMoov(moov, moovEnd, delta0) {
+  const top = mp4Boxes(moov, 8, moov.length);
+  if (!top) return null;
+  if (top.some((b) => b.type === "mvex")) return null; // fragmented MP4
+  const mvhd = top.find((b) => b.type === "mvhd");
+  if (!mvhd) return null;
+  const mv = moov.slice(mvhd.start, mvhd.end), mdv = new DataView(mv.buffer);
+  const mv1 = mv[8] === 1, movieTs = mdv.getUint32(mv1 ? 28 : 20);
+  if (!movieTs) return null;
+  const trimMovie = TRIM_SEC * movieTs;
+  const durOff = mv1 ? 32 : 24;
+  const movieDur = tGet(mdv, durOff, mv1);
+  if (movieDur && movieDur <= trimMovie * 2) return null; // too short to trim
+  tSet(mdv, durOff, mv1, movieDur - trimMovie);
+  const stcoFix = []; // [Uint8Array, offset, is64]
+  const parts = [];
+  let trakCount = 0;
+  for (const b of top) {
+    if (b.type === "mvhd") { parts.push(mv); continue; }
+    if (b.type !== "trak") { parts.push(moov.slice(b.start, b.end)); continue; }
+    const kids = mp4Boxes(moov, b.start + b.hdr, b.end);
+    if (!kids) return null;
+    const tkhdB = kids.find((k) => k.type === "tkhd"), mdiaB = kids.find((k) => k.type === "mdia");
+    if (!tkhdB || !mdiaB) return null;
+    // media timescale
+    const mkids = mp4Boxes(moov, mdiaB.start + mdiaB.hdr, mdiaB.end);
+    const mdhdB = mkids && mkids.find((k) => k.type === "mdhd");
+    if (!mdhdB) return null;
+    const md1 = moov[mdhdB.start + 8] === 1;
+    const mediaTs = new DataView(moov.buffer, moov.byteOffset).getUint32(mdhdB.start + (md1 ? 28 : 20));
+    if (!mediaTs) return null;
+    // start offset already in the file (e.g. audio priming)
+    let baseMedia = 0;
+    const edtsB = kids.find((k) => k.type === "edts");
+    if (edtsB) {
+      const ek = mp4Boxes(moov, edtsB.start + edtsB.hdr, edtsB.end);
+      const elst = ek && ek.find((k) => k.type === "elst");
+      if (elst) {
+        const dv = new DataView(moov.buffer, moov.byteOffset), e1 = moov[elst.start + 8] === 1;
+        const n = dv.getUint32(elst.start + 12), sz = e1 ? 20 : 12;
+        for (let i = 0; i < n; i++) {
+          const o = elst.start + 16 + i * sz;
+          const mt = e1 ? Number(dv.getBigInt64(o + 8)) : dv.getInt32(o + 4);
+          if (mt >= 0) { baseMedia = mt; break; }
+        }
+      }
+    }
+    // track duration (movie timescale), shortened
+    const tk = moov.slice(tkhdB.start, tkhdB.end), tdv = new DataView(tk.buffer), tk1 = tk[8] === 1;
+    const tdOff = tk1 ? 36 : 28;
+    const trackDur = tGet(tdv, tdOff, tk1);
+    const newDur = Math.max(0, trackDur - trimMovie);
+    tSet(tdv, tdOff, tk1, newDur);
+    // new edit list: one entry that starts 3.5 s into the media
+    const el = new Uint8Array(4 + 4 + 20), edv = new DataView(el.buffer);
+    el[0] = 1; // version 1, 64-bit fields
+    edv.setUint32(4, 1);
+    edv.setBigUint64(8, BigInt(Math.round(newDur)));
+    edv.setBigInt64(16, BigInt(Math.round(baseMedia + TRIM_SEC * mediaTs)));
+    edv.setInt16(24, 1); edv.setInt16(26, 0);
+    const edts = mp4Box("edts", mp4Box("elst", el));
+    const tparts = [tk, edts];
+    for (const k of kids) {
+      if (k.type === "tkhd" || k.type === "edts") continue;
+      const raw = moov.slice(k.start, k.end);
+      if (k.type === "mdia") collectChunkOffsets(raw, stcoFix);
+      tparts.push(raw);
+    }
+    parts.push(tparts);
+    trakCount++;
+  }
+  if (!trakCount) return null;
+  // sizes do not change when chunk offsets are edited, so the new moov size is known now
+  const size = (x) => (Array.isArray(x) ? 8 + x.reduce((a, y) => a + y.length, 0) : x.length);
+  const newLen = 8 + parts.reduce((a, x) => a + size(x), 0);
+  const delta = newLen - moov.length + (delta0 || 0);
+  // chunk offsets that point past the old moov move by the size change
+  for (const [buf, off, is64] of stcoFix) {
+    const dv = new DataView(buf.buffer, buf.byteOffset);
+    const n = dv.getUint32(off + 4);
+    for (let i = 0; i < n; i++) {
+      const o = off + 8 + i * (is64 ? 8 : 4);
+      if (is64) { const v = dv.getBigUint64(o); if (Number(v) >= moovEnd) dv.setBigUint64(o, v + BigInt(delta)); }
+      else { const v = dv.getUint32(o); if (v >= moovEnd) { if (v + delta > 0xffffffff || v + delta < 0) return null; dv.setUint32(o, v + delta); } }
+    }
+  }
+  const out = mp4Box("moov", mp4Join(parts.map((x) => (Array.isArray(x) ? mp4Box("trak", mp4Join(x)) : x))));
+  return out.length === newLen ? out : null;
+}
+// Finds stco/co64 tables inside an mdia box copy; edits happen in place on that copy.
+function collectChunkOffsets(mdia, list) {
+  const walk = (from, to) => {
+    const bs = mp4Boxes(mdia, from, to);
+    if (!bs) return;
+    for (const b of bs) {
+      if (b.type === "minf" || b.type === "stbl") walk(b.start + b.hdr, b.end);
+      else if (b.type === "stco" || b.type === "co64") list.push([mdia, b.start + b.hdr, b.type === "co64"]);
+    }
+  };
+  walk(8, mdia.length);
+}
+
+async function rangeGet(target, headers, a, b) {
+  const r = await fetch(target, { headers: { ...headers, Range: "bytes=" + a + "-" + b }, redirect: "follow" });
+  if (r.status !== 206) { if (r.body && r.body.cancel) r.body.cancel().catch(() => {}); return null; }
+  const total = Number(((r.headers.get("Content-Range") || "").split("/")[1]) || 0);
+  return { total, bytes: new Uint8Array(await r.arrayBuffer()) };
+}
+
+// Works out the trimmed file once: where the moov is and its new bytes. Cached for 6 hours.
+async function trimPlan(target, headers) {
+  const key = "https://cinedor.internal/trim/v1?u=" + enc(target);
+  const mem = trimMem.get(key);
+  if (mem && Date.now() - mem.at < 6 * 3600e3) return mem.plan;
+  try {
+    const hit = await caches.default.match(key);
+    if (hit) {
+      const plan = { total: Number(hit.headers.get("x-total")), moovStart: Number(hit.headers.get("x-ms")), moovEnd: Number(hit.headers.get("x-me")), moov: new Uint8Array(await hit.arrayBuffer()) };
+      if (plan.total > 0 && plan.moov.length) { trimMem.set(key, { at: Date.now(), plan }); return plan; }
+    }
+  } catch {}
+  const first = await rangeGet(target, headers, 0, 65535);
+  if (!first || !first.total || first.bytes.length < 16) return null;
+  const total = first.total;
+  const t0 = String.fromCharCode(...first.bytes.slice(4, 8));
+  if (t0 !== "ftyp") return null; // not an MP4
+  // walk the top-level boxes to find moov
+  let p = 0, moovStart = -1, moovEnd = -1, guard = 0;
+  while (p < total && guard++ < 64) {
+    let h = p + 16 <= first.bytes.length ? first.bytes.slice(p, p + 16) : (await rangeGet(target, headers, p, Math.min(total - 1, p + 15)) || {}).bytes;
+    if (!h || h.length < 8) return null;
+    const dv = new DataView(h.buffer, h.byteOffset);
+    let size = dv.getUint32(0);
+    const type = String.fromCharCode(h[4], h[5], h[6], h[7]);
+    if (size === 1) { if (h.length < 16) return null; size = Number(dv.getBigUint64(8)); }
+    else if (size === 0) size = total - p;
+    if (size < 8 || p + size > total) return null;
+    if (type === "moof") return null; // fragmented
+    if (type === "moov") { moovStart = p; moovEnd = p + size; break; }
+    p += size;
+  }
+  if (moovStart < 0 || moovEnd - moovStart > 64 * 1024 * 1024) return null;
+  const moovBytes = moovEnd <= first.bytes.length ? first.bytes.slice(moovStart, moovEnd) : (await rangeGet(target, headers, moovStart, moovEnd - 1) || {}).bytes;
+  if (!moovBytes || moovBytes.length !== moovEnd - moovStart) return null;
+  if (new DataView(moovBytes.buffer, moovBytes.byteOffset).getUint32(0) === 1) return null; // 64-bit moov header: leave it
+  const moov = mp4TrimMoov(moovBytes, moovEnd, 0);
+  if (!moov) return null;
+  const plan = { total, moovStart, moovEnd, moov };
+  trimMem.set(key, { at: Date.now(), plan });
+  if (trimMem.size > 50) trimMem.delete(trimMem.keys().next().value);
+  try {
+    await caches.default.put(key, new Response(moov, { headers: { "Cache-Control": "max-age=21600", "x-total": String(total), "x-ms": String(moovStart), "x-me": String(moovEnd) } }));
+  } catch {}
+  return plan;
+}
+
+// Serves the trimmed file, Range requests included. Returns null to send the original instead.
+async function serveTrimmedMp4(target, upHeaders, request, baseHeaders) {
+  const headers = { ...upHeaders };
+  delete headers.Range;
+  const plan = await trimPlan(target, headers).catch(() => null);
+  if (!plan) return null;
+  const delta = plan.moov.length - (plan.moovEnd - plan.moovStart);
+  const outTotal = plan.total + delta;
+  // the output file: [0, moovStart) from upstream, the new moov, [moovEnd, total) from upstream
+  const segs = [
+    { up: true, a: 0, b: plan.moovStart },
+    { up: false, data: plan.moov },
+    { up: true, a: plan.moovEnd, b: plan.total },
+  ];
+  let start = 0, end = outTotal - 1, partial = false;
+  const rh = (request && request.headers.get("Range")) || "";
+  const m = rh.match(/^bytes=(\d*)-(\d*)$/);
+  if (m && (m[1] || m[2])) {
+    if (m[1]) { start = Number(m[1]); if (m[2]) end = Math.min(outTotal - 1, Number(m[2])); }
+    else { start = Math.max(0, outTotal - Number(m[2])); }
+    if (start > end || start >= outTotal) {
+      return new Response(null, { status: 416, headers: { ...baseHeaders, "Content-Range": "bytes */" + outTotal } });
+    }
+    partial = true;
+  }
+  const pieces = [];
+  let pos = 0;
+  for (const s of segs) {
+    const len = s.up ? s.b - s.a : s.data.length;
+    const from = Math.max(start, pos), to = Math.min(end + 1, pos + len);
+    if (from < to) pieces.push(s.up ? { up: true, a: s.a + (from - pos), b: s.a + (to - pos) } : { up: false, data: s.data.subarray(from - pos, to - pos) });
+    pos += len;
+  }
+  const out = new Headers(baseHeaders);
+  out.set("Content-Type", "video/mp4");
+  out.set("Accept-Ranges", "bytes");
+  out.set("Content-Length", String(end - start + 1));
+  if (partial) out.set("Content-Range", "bytes " + start + "-" + end + "/" + outTotal);
+  if (request && request.method === "HEAD") return new Response(null, { status: partial ? 206 : 200, headers: out });
+  let i = 0, reader = null;
+  const body = new ReadableStream({
+    async pull(ctl) {
+      while (true) {
+        if (reader) {
+          const r = await reader.read();
+          if (!r.done) { ctl.enqueue(r.value); return; }
+          reader = null; i++;
+          continue;
+        }
+        if (i >= pieces.length) { ctl.close(); return; }
+        const pc = pieces[i];
+        if (!pc.up) { ctl.enqueue(pc.data); i++; return; }
+        const r = await fetch(target, { headers: { ...headers, Range: "bytes=" + pc.a + "-" + (pc.b - 1) }, redirect: "follow" });
+        if (r.status !== 206 || !r.body) { ctl.error(new Error("upstream range failed")); return; }
+        reader = r.body.getReader();
+      }
+    },
+    cancel() { if (reader) reader.cancel().catch(() => {}); },
+  });
+  return new Response(body, { status: partial ? 206 : 200, headers: out });
+}
+
 async function handleLinkGo(q, cors, ctx, request) {
   const linkId = q.get("id") || "";
   const token = q.get("token") || "";
@@ -539,6 +802,21 @@ async function handleLinkGo(q, cors, ctx, request) {
     if (rangeHeader) upHeaders.Range = rangeHeader;
     if (src === "s5") upHeaders.Referer = "https://filmsoo.vip/";
     else if (src === "s1" || /hakunaymatata\.com/i.test(finalTarget)) upHeaders.Referer = "https://moviebox01.com/";
+    // S2/S4: the downloaded MP4 starts 3.5 s later (cuts the source's intro sound)
+    if (needsDownloadTrim(src, finalTarget) && !/\.(mkv|webm|avi)(\?|$)/i.test(finalTarget) && !/^(mkv|webm|avi)$/i.test(fmtHint)) {
+      const tn = buildBrandedFilename(res.link.title, qHint, "mp4", seHint, epHint, "video/mp4", finalTarget);
+      const trimmed = await serveTrimmedMp4(finalTarget, upHeaders, request, {
+        ...cors,
+        "Content-Disposition": `attachment; filename="${tn.ascii}"; filename*=UTF-8''${enc(tn.utf8)}`,
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
+      }).catch(() => null);
+      if (trimmed) {
+        if (!isHead && (!rangeHeader || /^bytes=0-/i.test(rangeHeader))) recordClick();
+        return trimmed;
+      }
+    }
     const upRes = await fetch(finalTarget, { method: isHead ? "HEAD" : "GET", headers: upHeaders, redirect: "follow" });
     const ct = String(upRes.headers.get("Content-Type") || "").toLowerCase();
     if (!upRes.ok || ct.includes("text/html") || ct.includes("application/xhtml+xml")) {
@@ -2418,6 +2696,29 @@ async function handleStreamProxy(request, url, cors) {
   if (ref) hdrs.Referer = ref;
   const range = request.headers.get("Range");
   if (range) hdrs.Range = range;
+
+  const dlName = (ext) => {
+    const brandRaw = String((cfg.player && cfg.player.brandName) || "Cinedor").replace(/[\x00-\x1f\r\n"/\\<>:*?|;]+/g, " ").trim().slice(0, 32) || "Cinedor";
+    const titleRaw = String(url.searchParams.get("title") || url.searchParams.get("name") || "Video").replace(/[\x00-\x1f\r\n"/\\<>:*?|;]+/g, " ").trim().slice(0, 96) || "Video";
+    const qRaw = String(url.searchParams.get("q") || "").replace(/[^A-Za-z0-9._ -]/g, "").trim().slice(0, 24);
+    const qTag = qRaw && !/^hd$/i.test(qRaw) ? ` (${qRaw})` : "";
+    const seN = Number(url.searchParams.get("se") || 0);
+    const epN = Number(url.searchParams.get("ep") || 0);
+    const epTag = seN > 0 && epN > 0 ? ` S${String(seN).padStart(2, "0")}E${String(epN).padStart(2, "0")}` : epN > 0 ? ` E${String(epN).padStart(2, "0")}` : "";
+    const utf8 = `${brandRaw} - ${titleRaw}${epTag}${qTag}.${ext}`.replace(/\s{2,}/g, " ").trim();
+    const ascii = utf8.replace(/[^\x20-\x7E]/g, "").trim() || `${brandRaw} - Video.${ext}`;
+    return `attachment; filename="${ascii}"; filename*=UTF-8''${enc(utf8)}`;
+  };
+  // S2/S4 downloads: the MP4 starts 3.5 s later (cuts the source's intro sound)
+  const fmtLow = String(url.searchParams.get("fmt") || "").toLowerCase();
+  if (isDl && (request.method === "GET" || request.method === "HEAD") && needsDownloadTrim(src, target) && !/\.(mkv|webm|avi|m3u8)(\?|$)/i.test(target) && !/^(mkv|webm|avi)$/.test(fmtLow)) {
+    const trimmed = await serveTrimmedMp4(target, hdrs, request, {
+      ...cors,
+      "Content-Disposition": dlName("mp4"),
+      "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Range, Accept-Ranges",
+    }).catch(() => null);
+    if (trimmed) return trimmed;
+  }
 
   const up = await fetch(target, { method: request.method === "HEAD" ? "HEAD" : "GET", headers: hdrs, redirect: "follow" });
   const ct = (up.headers.get("Content-Type") || "").toLowerCase();
