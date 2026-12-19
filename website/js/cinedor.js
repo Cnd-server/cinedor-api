@@ -45,7 +45,7 @@ export function resolveTitle(it) {
       episodes: eps.map((e) => ({ season: e.season || 1, episode: e.episode, title: e.title || "", plays: (e.streams || []).length > 0 })),
       plays: (r.streamOptions || []).length > 0 || playsEp,
       downloads: files > 0,
-      files: (r.downloadOptions || []).map((f) => ({ quality: f.quality || "HD", size: f.size || "", format: f.format || "", mkv: !!f.mkv })),
+      files: (r.downloadOptions || []).map((f, i) => ({ i, quality: f.quality || "HD", rawQuality: f.quality || "", size: f.size || "", src: f.src || "", format: f.format || "", mkv: !!f.mkv })),
     };
   });
   known.set(k, p);
@@ -87,4 +87,10 @@ export async function apiList(src, cat, page) {
 export async function apiSearch(src, q) {
   const r = await call("/search?src=" + enc(src) + "&q=" + enc(q), {}, 15000);
   return (r && r.ok && r.items) || [];
+}
+
+// The file of one quality, straight away: the download page sends the browser on to that file.
+export async function downloadFile(it, f) {
+  const page = await downloadPage(it);
+  return page + "&pick=" + (f.i || 0) + "&q=" + enc(f.rawQuality || "") + "&sz=" + enc(f.size || "") + "&srv=" + enc(f.src || "");
 }

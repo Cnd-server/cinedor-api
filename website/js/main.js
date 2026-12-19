@@ -6,7 +6,7 @@ import {
   s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, infoFor, ratingFor, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
 } from "./api.js";
 import { play, qNum, closePlayer, preparePlayer, showFail, setDubs } from "./player.js";
-import { resolveTitle, playerUrl, downloadPage } from "./cinedor.js";
+import { resolveTitle, playerUrl, downloadPage, downloadFile } from "./cinedor.js";
 
 const view = document.getElementById("view");
 const PHONE_APK = "/app.apk";
@@ -761,9 +761,27 @@ async function titlePage(src, path) {
     const box = document.getElementById("fileList");
     const fl = (api.files || []).slice().sort((a, b) => qNum(b.quality) - qNum(a.quality));
     const sub = (f) => [f.mkv ? "MKV" : f.format && f.format !== "PAGE" ? f.format : "", f.size].filter(Boolean).join(" · ");
-    box.innerHTML = (fl.length ? '<div class="files">' + fl.slice(0, 8).map((f) => '<div class="file"><div><b>' + esc(f.quality) + "</b><br><span>" + esc(sub(f) || "MP4") + "</span></div></div>").join("") + "</div>"
+    box.innerHTML = (fl.length ? '<div class="files">' + fl.slice(0, 8).map((f, n) => '<button class="file" type="button" data-f="' + n + '" style="width:100%;text-align:left;cursor:pointer;font:inherit;color:inherit"><div><b>' + esc(f.quality) + "</b><br><span>" + esc(sub(f) || "MP4") + '</span></div><span style="margin-left:auto;color:var(--red,#e50914)">' + icon.down + "</span></button>").join("") + "</div>"
       : '<p class="note">' + (isSeries ? "Every episode is on the download page." : "The files are on the download page.") + "</p>") +
       '<div class="actions" style="margin-top:14px"><button class="btn primary" type="button" id="dlPage">' + icon.down + " Open the download page</button></div>";
+    // A quality button downloads that file at once (through the Cinedor download page, so the file keeps the Cinedor name).
+    box.querySelectorAll("[data-f]").forEach((b) => {
+      b.onclick = async () => {
+        const f = fl[Number(b.dataset.f)];
+        const win = window.open("about:blank", "_blank");
+        b.disabled = true;
+        toast("Starting download…");
+        try {
+          const u = await downloadFile(it, f);
+          if (win && !win.closed) win.location.href = u; else location.href = u;
+        } catch (err) {
+          if (win) win.close();
+          toast(err.message || "Try again in a moment");
+        } finally {
+          b.disabled = false;
+        }
+      };
+    });
     document.getElementById("dlPage").onclick = async (e) => {
       const b = e.currentTarget;
       // The window is opened at once (phones block windows opened later) and gets the address when it is ready.

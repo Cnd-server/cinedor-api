@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.1.1";
+const VERSION = "3.1.2";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -938,6 +938,18 @@ async function renderBrandedDownloadPage(linkId, url, request) {
   const sealedT = new Map();
   for (const d of [...dls, ...eps.flatMap((ep) => ep.downloads || [])]) {
     if (d && d.url && !sealedT.has(d.url)) sealedT.set(d.url, await sealLink({ u: String(d.url) }));
+  }
+  // ?pick=<n>&q=<quality>&sz=<size>: the website's quality button starts that file at once.
+  if (url.searchParams.has("pick")) {
+    const norm = (x) => String(x || "").trim().toLowerCase();
+    const wq = norm(url.searchParams.get("q")), wsz = norm(url.searchParams.get("sz")), wsrc = norm(url.searchParams.get("srv"));
+    const n = parseInt(url.searchParams.get("pick") || "-1", 10);
+    const same = (d) => d && norm(d.quality) === wq && (!wsz || norm(d.size) === wsz) && (!wsrc || norm(d.src) === wsrc);
+    const d = same(dls[n]) ? dls[n] : (dls.find(same) || dls.find((x) => x && norm(x.quality) === wq && (!wsz || norm(x.size) === wsz)) || dls.find((x) => x && norm(x.quality) === wq));
+    if (d && d.url && sealedT.get(d.url)) {
+      const go = url.origin + "/links/go?id=" + enc(linkId) + "&token=" + enc(token) + "&src=" + enc(d.src) + "&tt=" + sealedT.get(d.url) + "&q=" + enc(d.quality || "") + "&fmt=" + enc(d.format || "");
+      return new Response(null, { status: 302, headers: { Location: go, "Cache-Control": "no-store" } });
+    }
   }
   const dlHtml = dls.length
     ? dls.map((d) => `<a class="opt" href="/links/go?id=${enc(linkId)}&token=${enc(token)}&src=${enc(d.src)}&tt=${sealedT.get(d.url) || ""}&q=${enc(d.quality || "")}&fmt=${enc(d.format || "")}"><div class="info"><b>${escHtml(d.quality)} · ${escHtml(d.format)}${d.language ? " · " + escHtml(d.language) : ""}</b><small>${escHtml(pubSrv(d.src))}${d.size ? " · " + escHtml(d.size) : ""}</small></div><span class="act">${lang === "bn" ? "ডাউনলোড" : "Download"}</span></a>`).join("")
@@ -3496,6 +3508,7 @@ select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;bo
   <video id="v" controls playsinline></video>
   <div id="bar"><select id="q" hidden></select><a id="dl" class="btn" hidden download>Download</a></div>
   <div id="msg">Preparing player...</div>
+  <div id="note" hidden style="position:absolute;top:44px;left:16px;right:16px;z-index:7;background:rgba(15,15,18,.92);border:1px solid #26262c;border-radius:8px;padding:8px 10px;font-size:12px;color:#e8e8ee"></div>
 </div>
 <script type="application/json" id="cd-data">${preJson}</script>
 <script>
@@ -3523,9 +3536,39 @@ select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;bo
     if(muteIntro && v.currentTime < MUTE_SEC){ if(!v.muted){ userMuted = false; forcing = true; v.muted = true; } }
     else if(!forcing){ userMuted = v.muted; }
   });
+  // Some files are HEVC (H.265): many phone browsers play only their sound, with a black picture.
+  // Those copies go last when the browser can't show HEVC, and a copy with no picture moves on to the next one.
+  const noteEl = document.getElementById('note');
+  function showNote(t){ noteEl.textContent = t; noteEl.hidden = false; clearTimeout(showNote.t); showNote.t = setTimeout(function(){ noteEl.hidden = true; }, 6000); }
+  const HEVC_RE = /hevc|x265|h\\.?265/i;
+  const isHevc = (st) => HEVC_RE.test(String(st.quality || '') + ' ' + String(st.label || '') + ' ' + String(st.codec || ''));
+  let hevcOk = false;
+  try {
+    const c = 'video/mp4; codecs="hvc1.1.6.L93.B0"';
+    hevcOk = !!v.canPlayType(c) || !!(window.MediaSource && MediaSource.isTypeSupported && MediaSource.isTypeSupported(c));
+  } catch (e) {}
+  const tried = new Set();
+  let loadNo = 0;
+  function nextStream(why){
+    const t = v.currentTime;
+    const i = streams.findIndex(function(s){ return !tried.has(s); });
+    if(i < 0){ showNote(why + ' Download it, or watch in the Cinedor app.'); return; }
+    showNote(why + ' Trying ' + (streams[i].quality || 'another copy') + '…');
+    triedProxy = false; if(!q.hidden) q.value = String(i);
+    loadStream(streams[i], proxyMode === 'always' || streams[i].src === 's1');
+    v.addEventListener('loadedmetadata', function(){ if(t > 0) v.currentTime = t; }, { once: true });
+    v.play().catch(function(){});
+  }
+  v.addEventListener('playing', function(){
+    const my = loadNo;
+    setTimeout(function(){
+      if(my !== loadNo || v.paused) return;
+      if(v.currentTime > 0.3 && v.videoWidth === 0 && v.videoHeight === 0) nextStream('This copy has no picture on this device.');
+    }, 2500);
+  });
   function loadStream(st, useProxy){
     if(!st) return;
-    cur = st;
+    cur = st; tried.add(st); loadNo++;
     muteIntro = needsIntroMute(st);
     if(muteIntro){ if(!v.muted){ forcing = true; v.muted = true; } }
     else if(forcing){ forcing = false; v.muted = userMuted; }
@@ -3535,7 +3578,11 @@ select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;bo
     const isHls = st.type === 'hls' || /\\.m3u8(\\?|$)/i.test(st.url);
     if(isHls && window.Hls && Hls.isSupported()){
       hls = new Hls(); hls.loadSource(u); hls.attachMedia(v);
-      hls.on(Hls.Events.ERROR, function(_, d){ if(d.fatal && !alreadyProxied && !useProxy && proxyMode !== 'direct'){ triedProxy = true; loadStream(st, true); } });
+      hls.on(Hls.Events.ERROR, function(_, d){
+        if(!d.fatal) return;
+        if(!alreadyProxied && !useProxy && proxyMode !== 'direct'){ triedProxy = true; loadStream(st, true); }
+        else if(streams.length > 1) nextStream('This copy would not play.');
+      });
     } else { v.src = u; v.load(); }
     if(st.type === 'mp4' && ${JSON.stringify(Boolean(cfg.player.allowDownloadButton))}){
       dl.href = alreadyProxied ? (st.url.includes('dl=1') ? st.url : st.url + '&dl=1') : ('/stream?url=' + encodeURIComponent(st.url) + '&src=' + encodeURIComponent(st.src || '') + '&dl=1');
@@ -3543,7 +3590,8 @@ select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;bo
     } else { dl.hidden = true; }
   }
   v.addEventListener('error', function(){
-    if(cur && !triedProxy && proxyMode !== 'direct'){ triedProxy = true; loadStream(cur, true); }
+    if(cur && !triedProxy && proxyMode !== 'direct' && !/\\/stream\\?/i.test(cur.url)){ triedProxy = true; loadStream(cur, true); }
+    else if(streams.length > 1) nextStream(cur && isHevc(cur) && !hevcOk ? 'This browser cannot show HEVC video.' : 'This copy would not play.');
   });
   const direct = p.get('url');
   if(direct){
@@ -3565,6 +3613,7 @@ select,a.btn{background:rgba(15,15,18,.9);color:#fff;border:1px solid #26262c;bo
   if(!streams.length && data.episode){ streams = playable(data.episode.streams); if(data.episode.season && data.episode.episode) titleEl.textContent += ' · S' + String(data.episode.season).padStart(2,'0') + 'E' + String(data.episode.episode).padStart(2,'0'); }
   if(!streams.length && data.episodes && data.episodes[0]){ streams = playable(data.episodes[0].streams); }
   if(!streams.length){ msg.textContent = 'No direct playable MP4/HLS stream found.'; return; }
+  if(!hevcOk) streams = streams.filter(function(s){ return !isHevc(s); }).concat(streams.filter(isHevc));
   if(streams.length > 1){
     q.hidden = false;
     streams.forEach((s, i) => { const o = document.createElement('option'); o.value = i; o.textContent = (s.quality || 'HD') + ' · ' + String(s.type || '').toUpperCase() + (s.language ? ' · ' + s.language : ''); q.appendChild(o); });
