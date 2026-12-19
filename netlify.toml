@@ -1,0 +1,6 @@
+# Netlify: the Cinedor website is in the "website" folder. Nothing to build, the files go out as they are.
+# (The settings and headers for the site are in website/netlify.toml.)
+[build]
+  base = "website"
+  publish = "."
+  command = "echo 'Cinedor website: no build step'"
