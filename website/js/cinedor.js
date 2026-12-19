@@ -3,7 +3,8 @@
 // The key only works on the websites written on it in Admin → API keys, so copying it is no use.
 const C = (typeof window !== "undefined" && window.CINEDOR_API) || {};
 export const API = String(C.url || "https://official.cinedor-api.workers.dev").replace(/\/+$/, "");
-const KEY = String(C.key || "");
+// Until a real key is pasted in index.html, no key is sent (the API works without one when "Require key" is off).
+const KEY = /^cd_[A-Za-z0-9]{8,}$/.test(String(C.key || "").trim()) ? String(C.key).trim() : "";
 const enc = encodeURIComponent;
 
 async function call(path, init = {}, ms = 25000) {
