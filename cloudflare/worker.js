@@ -18,7 +18,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "2.8.0";
+const VERSION = "2.8.1";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -2830,7 +2830,28 @@ async function handleStreamProxy(request, url, cors) {
     if (trimmed) return trimmed;
   }
 
-  const up = await fetch(target, { method: request.method === "HEAD" ? "HEAD" : "GET", headers: hdrs, redirect: "follow" });
+  const upMethod = request.method === "HEAD" ? "HEAD" : "GET";
+  const upHost = (u) => { try { return new URL(u).hostname; } catch { return "file server"; } };
+  let up;
+  try {
+    up = await fetch(target, { method: upMethod, headers: hdrs, redirect: "follow" });
+    // Some MovieBox file servers refuse the Referer: try once more without it
+    if ((up.status === 401 || up.status === 403) && hdrs.Referer && (src === "s1" || /hakunaymatata\.com|aoneroom\.com/i.test(target))) {
+      if (up.body && up.body.cancel) up.body.cancel().catch(() => {});
+      const h2 = { ...hdrs }; delete h2.Referer;
+      up = await fetch(target, { method: upMethod, headers: h2, redirect: "follow" });
+    }
+  } catch (e) {
+    if (isDl) { await logErr(src || "?", "/stream download", "", "NETWORK", "Could not reach " + upHost(target)); return Response.redirect(target, 302); }
+    return json({ ok: false, error: "Could not reach the video server." }, 502, cors);
+  }
+  // A download must never carry an error page as the "file" (the browser shows ERR_INVALID_RESPONSE).
+  // If the file server refuses the worker, send the browser straight to the file instead.
+  if (isDl && (!up.ok || /text\/html/i.test(up.headers.get("Content-Type") || ""))) {
+    if (up.body && up.body.cancel) up.body.cancel().catch(() => {});
+    await logErr(src || "?", "/stream download", "", "HTTP " + up.status, upHost(target) + " refused the download (HTTP " + up.status + "), sent the browser to the file directly");
+    return Response.redirect(target, 302);
+  }
   const ct = (up.headers.get("Content-Type") || "").toLowerCase();
   const clNum = Number(up.headers.get("Content-Length") || "0");
   let isPlaylist = /\.m3u8(\?|$)/i.test(target) || ct.includes("mpegurl");
