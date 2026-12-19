@@ -62,7 +62,7 @@ X-Api-Key: cd_xxxxxxxxxxxxxxxx
 
 **ভাগগুলো (`cat`):** `new`, `movies`, `series`, `anime`, `bangla`, `hindi`, `korean`, `hollywood`
 
-**শুধু একটা সার্ভার চাইলে:** লিংকের শেষে `&src=s2` জুড়ে দাও (`s1` থেকে `s6`)।
+**শুধু একটা সার্ভার চাইলে:** লিংকের শেষে `&src=s2` জুড়ে দাও (`s1` থেকে `s7`; `s7` = MovieDokan + EXdokan 18+)।
 
 ### একটা মুভি দেখতে যেমন আসে
 ```json
