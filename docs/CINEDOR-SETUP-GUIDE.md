@@ -258,3 +258,12 @@ Admin-এর **App config**-এ যা বদলাবে, সেটা অ্�
 - **চাবি:** কাউকে দিও না। ওয়েবসাইটের চাবিতে সবসময় Only these websites দিও।
 - **API-এর ঠিকানা:** কখনো বদলালে `website.html`, অ্যাপ আর `cinedor-setup.json`-এ নতুন ঠিকানা বসাতে হবে।
 - **সার্ভার:** কোনো সার্ভার বন্ধ থাকলে API নিজেই অন্য সার্ভার থেকে মুভি আনে। একই মুভি কোন কোন সার্ভারে আছে, সেটা `also`-তে দেখায়।
+
+---
+
+## MovieBox (Cinedor 1) "HTTP 429" দেখালে — Vercel relay
+
+Cloudflare থেকে MovieBox প্রায়ই "HTTP 429" দেয়। সমাধান: Vercel-এ একটা ছোট relay।
+পুরো ধাপে ধাপে গাইড: [`relay-vercel/README.md`](../relay-vercel/README.md)।
+Admin → **Settings** → **MovieBox relay (Cinedor 1)** থেকে ঠিকানা আর key বসাও,
+তারপর **Test the relay**।
