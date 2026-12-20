@@ -1507,3 +1507,34 @@ body.sub main { padding-top: 10px !important; }
 .file.tk .tk-b { color: var(--red); font-size: 11.5px; }
 .file.tk.best .tk-b { color: #fff; }
 .file.tk .tk-cut { font-size: 0; }
+
+/* Poster cards as cinema tickets (design V): poster, a dashed cut with two notches, then the stub. */
+a.card { position: relative; display: flex; flex-direction: column; border-radius: 18px; padding: 7px 7px 0; background: linear-gradient(180deg, var(--card), var(--surface-solid)); border: 1px solid var(--border); box-shadow: var(--shadow); overflow: visible; }
+a.card .pic { border-radius: 13px; margin: 0; }
+a.card .b-kind:not(.b-dl) { display: none !important; }
+a.card .b-row:not(:has(.b-dl)) { display: none; }
+a.card .b-rate { display: inline-flex; align-items: center; gap: 3px; background: none !important; box-shadow: none !important; padding: 0 !important; margin: 0; color: #e0a100; font-weight: 900; font-size: 11.5px; position: static; backdrop-filter: none; }
+:root[data-theme="dark"] a.card .b-rate { color: #ffd24a; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) a.card .b-rate { color: #ffd24a; } }
+a.card .b-rate svg { width: 11px; height: 11px; fill: currentColor; stroke: none; }
+a.card .b-trend { background: linear-gradient(135deg, #ff9a3d, #e50914) !important; color: #fff !important; border-radius: 999px !important; padding: 4px 8px !important; font-size: 9.5px !important; letter-spacing: 0.06em; border: 0 !important; box-shadow: 0 4px 12px rgba(229, 9, 20, 0.45); }
+a.card .b-trend::before { display: none !important; }
+a.card:has(.b-trend) { border-color: rgba(229, 9, 20, 0.5); background: linear-gradient(180deg, rgba(229, 9, 20, 0.16), var(--surface-solid) 60%); }
+.tk-cut { align-self: stretch; height: 14px; margin: 0 4px; flex: none; background: linear-gradient(90deg, color-mix(in srgb, var(--muted) 45%, transparent) 55%, transparent 0) 0 50% / 9px 2px repeat-x; }
+.tk-stub { display: flex; align-items: flex-end; gap: 6px; padding: 0 5px 10px; min-width: 0; }
+.tk-tx { flex: 1; min-width: 0; }
+a.card .tk-stub .name { margin: 0; text-align: left; font-size: 13.5px; font-weight: 900; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; -webkit-line-clamp: unset; display: block; }
+a.card .tk-stub .name .yr { display: none; }
+.tk-meta { margin: 3px 0 0; display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 700; color: var(--muted); }
+.tk-meta .tk-rate:empty { display: none; }
+.tk-meta .tk-rate:not(:empty) + .tk-yr::before { content: "· "; }
+a.card .tk-stub .stat { margin: 3px 0 0; text-align: left; justify-content: flex-start; font-size: 11px; }
+.tk-lang { margin-left: auto; flex: 0 1 auto; min-width: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9.5px; font-weight: 900; letter-spacing: 0.03em; text-transform: uppercase; padding: 4px 7px; border-radius: 7px; background: rgba(59, 130, 246, 0.16); color: #3b82f6; }
+.tk-lang.bn { background: rgba(34, 197, 94, 0.16); color: #16a34a; }
+:root[data-theme="dark"] .tk-lang { color: #7cb6ff; } :root[data-theme="dark"] .tk-lang.bn { color: #4ade80; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .tk-lang { color: #7cb6ff; } :root:not([data-theme="light"]) .tk-lang.bn { color: #4ade80; } }
+@media (max-width: 760px) { a.card { padding: 5px 5px 0; border-radius: 15px; } a.card .pic { border-radius: 11px; } .tk-stub { padding: 0 3px 8px; } a.card .tk-stub .name { font-size: 12.5px; } .tk-lang { font-size: 8.5px; padding: 3px 5px; } }
+a.card .pic span.b-trend.b-trend.b-trend { display: inline-flex; margin: 0 !important; padding: 4px 9px !important; font-size: 9.5px !important; letter-spacing: 0.07em; line-height: 1.1; border-radius: 999px !important; background: linear-gradient(135deg, #ff9a3d, #e50914) !important; clip-path: none !important; color: #fff !important; box-shadow: 0 4px 12px rgba(229, 9, 20, 0.45) !important; }
+a.card .pic span.b-trend.b-trend.b-trend::before, a.card .pic span.b-trend.b-trend.b-trend::after { display: none !important; }
+a.card > .tk-stub { align-self: stretch; }
+a.card > .tk-cut { width: calc(100% - 8px) !important; min-width: 0; display: block !important; }

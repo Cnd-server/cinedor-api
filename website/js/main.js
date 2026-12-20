@@ -125,7 +125,7 @@ function card(it, extra = "") {
   // note does not already say it) and the type, or "Download" for a download-only title.
   const kind = it.src === "s3" ? '<span class="b-kind b-dl">' + icon.down + "Download</span>"
     : webOpt("badges") ? '<span class="b-kind">' + esc(kindLabel[it.kind] || "Movie") + "</span>" : "";
-  const langShown = cap ? "" : lang;
+  const langShown = "";
   const pic = it.poster
     ? posterImg(it.poster, 360)
     : "";
@@ -133,11 +133,16 @@ function card(it, extra = "") {
     (!rate && webOpt("rating") ? ' data-rn="' + esc(it.name) + '" data-ry="' + esc(it.year || "") + '" data-rk="' + esc(it.kind || "") + '"' : "") + ">" +
     '<div class="pic"><div class="ph">' + esc(it.name) + "</div>" + pic +
     // Top-left corner: pin, then the rating under it. Top-right: quality.
-    '<div class="b-top"><div class="b-left">' + (pin ? '<span class="b-pin">' + icon.pin + "PINNED</span>" : "") + (it._tr || HOT.has(viewKey(it)) ? TREND_BADGE : "") + rate + "</div>" + (q ? '<span class="b-q">' + esc(q) + "</span>" : "") + "</div>" +
+    '<div class="b-top"><div class="b-left">' + (pin ? '<span class="b-pin">' + icon.pin + "PINNED</span>" : "") + (it._tr || HOT.has(viewKey(it)) ? TREND_BADGE : "") + "</div>" + (q ? '<span class="b-q">' + esc(q) + "</span>" : "") + "</div>" +
     '<div class="b-bottom">' + (cap ? '<span class="b-cap">' + esc(cap) + "</span>" : "") + '<div class="b-row">' + (langShown || "<i></i>") + kind + "</div></div>" +
     (it.adult ? '<span class="b-18">18+</span>' : "") + extra + "</div>" +
-    '<p class="stat" hidden></p>' +
-    '<p class="name">' + esc(it.name) + (it.year ? ' <span class="yr">(' + esc(it.year) + ")</span>" : "") + "</p></a>";
+    // Ticket stub (design V): a dashed cut, then the name, rating · year and the language.
+    '<div class="tk-cut"></div><div class="tk-stub"><div class="tk-tx">' +
+    '<p class="name">' + esc(it.name) + (it.year ? ' <span class="yr">(' + esc(it.year) + ")</span>" : "") + "</p>" +
+    '<p class="tk-meta"><span class="tk-rate">' + rate + "</span>" + (it.year ? '<span class="tk-yr">' + esc(it.year) + "</span>" : "") +
+    // The language, unless the yellow note on the poster already says it.
+    (lang && !cap ? '<span class="tk-lang' + (it.dub || /bangla|bengali/i.test(it.lang || "") ? " bn" : "") + '">' + lang.replace(/<[^>]+>/g, "") + "</span>" : "") + "</p>" +
+    '<p class="stat" hidden></p></div></div></a>';
 }
 // TRENDING (as on the big movie sites): titles the Admin marked, the most viewed ones and the
 // first new uploads. The most viewed list comes with the view counts, so cards drawn earlier get it then.
@@ -167,7 +172,7 @@ function fillStats() {
       if (left) left.insertAdjacentHTML(left.querySelector(".b-pin") ? "beforeend" : "afterbegin", TREND_BADGE);
     });
     document.querySelectorAll(".card[data-k] .stat[hidden]").forEach((el) => {
-      const k = el.parentElement.dataset.k;
+      const k = el.closest(".card").dataset.k;
       const n = showV ? (st.views || {})[k] || 0 : 0;
       const at = showD ? (st.seen || {})[k] || 0 : 0;
       const parts = [];
@@ -188,8 +193,8 @@ function rateNext() {
     if (!el.isConnected) continue;
     rateBusy++;
     ratingFor({ name: el.dataset.rn, year: el.dataset.ry, kind: el.dataset.rk }).then((r) => {
-      const left = el.querySelector(".b-left");
-      if (r && el.isConnected && left && !left.querySelector(".b-rate")) left.insertAdjacentHTML("beforeend", '<span class="b-rate">' + icon.star + esc(r) + "</span>");
+      const left = el.querySelector(".tk-rate") || el.querySelector(".b-left");
+      if (r && el.isConnected && left && !el.querySelector(".b-rate")) left.insertAdjacentHTML("beforeend", '<span class="b-rate">' + icon.star + esc(r) + "</span>");
     }).catch(() => {}).finally(() => { rateBusy--; rateNext(); });
   }
 }
@@ -219,8 +224,8 @@ function fixCanon() {
       if (c.poster && img && img.dataset.o !== c.poster) { img.dataset.o = c.poster; img.src = thumb(c.poster, 360); }
       else if (c.poster && !img) { const pic = a.querySelector(".pic .ph"); if (pic) pic.insertAdjacentHTML("afterend", posterImg(c.poster, 360)); }
       // Another server's copy of this title has a rating: the poster shows it too.
-      const left = a.querySelector(".b-left");
-      if (c.rating && Number(c.rating) > 0 && webOpt("rating") && left && !left.querySelector(".b-rate")) left.insertAdjacentHTML("beforeend", '<span class="b-rate">' + icon.star + esc(Number(c.rating).toFixed(1)) + "</span>");
+      const left = a.querySelector(".tk-rate") || a.querySelector(".b-left");
+      if (c.rating && Number(c.rating) > 0 && webOpt("rating") && left && !a.querySelector(".b-rate")) left.insertAdjacentHTML("beforeend", '<span class="b-rate">' + icon.star + esc(Number(c.rating).toFixed(1)) + "</span>");
     });
   }, 300);
 }
