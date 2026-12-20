@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.5.9";
+const VERSION = "3.5.10";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -1714,6 +1714,37 @@ const s7Real = (list) => Promise.all(list.map(async (d) => {
 }));
 const s7PageFiles = (d) => (d.files || []).map((f) => ({ src: "s7", serverName: SERVER_NAMES.s7, quality: f.quality, format: "MKV", size: f.size, language: f.language || d.item.lang, url: f.url, verified: true }));
 
+// MovieNest's "Direct Download" goes through its cloud pages before the file:
+// xcloud.asia → xcloud1.space (page) → xcloud1.sbs/…?token= (page) → /redirect/cloud2/… → the file.
+// The names of those sites change, so each step is found by its shape, not by its name.
+async function s4CloudFile(startUrl) {
+  const ua = { "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36" };
+  const id = (String(startUrl).match(/\/([A-Za-z0-9]{8,40})(?:[?#]|$)/) || [])[1] || "";
+  if (!id) return "";
+  const page = async (u, ref) => {
+    const r = await fetch(u, { headers: { ...ua, ...(ref ? { Referer: ref } : {}) }, redirect: "follow" });
+    const ct = String(r.headers.get("Content-Type") || "");
+    if (!r.ok || !ct.includes("text/html")) { if (r.body && r.body.cancel) r.body.cancel().catch(() => {}); return null; }
+    return { url: r.url || u, html: await r.text() };
+  };
+  // 1) the first cloud page: it links to the next one with a token
+  const p1 = await within(page(startUrl, ""), 8000);
+  if (!p1) return "";
+  const next = (p1.html.match(new RegExp('href="(https://[^"/]+/' + id + '\\?token=[^"]+)"')) || [])[1] || "";
+  if (!next || !isSafePublicUrl(next)) return "";
+  // 2) the download page: its "cloud" buttons send the browser to the file
+  const p2 = await within(page(next.replace(/&amp;/g, "&"), p1.url), 8000);
+  if (!p2) return "";
+  const reds = [...p2.html.matchAll(/href="(\/redirect\/cloud\d*\/[^"]+)"/g)].map((m) => new URL(m[1], p2.url).href);
+  for (const r of reds) {
+    const res = await within(fetch(r, { headers: { ...ua, Referer: p2.url }, redirect: "manual" }), 8000);
+    const to = res && res.headers ? String(res.headers.get("Location") || "").trim() : "";
+    if (res && res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    if (to && isSafePublicUrl(to) && !/\.(?:php|html?)(?:[?#]|$)/i.test(new URL(to).pathname)) return to;
+  }
+  return "";
+}
+
 async function resolveS4DirectTarget(filePageUrl) {
   const clean = String(filePageUrl || "").trim();
   if (!isSafePublicUrl(clean)) return { directUrl: "", pageUrl: "" };
@@ -1737,7 +1768,10 @@ async function resolveS4DirectTarget(filePageUrl) {
     const dr = await fetch(`${origin}/file/${enc(fid)}/download?token=${enc(tok)}&mode=direct&_t=${Date.now()}`, { headers: hdrs, redirect: "manual" }).catch(() => null);
     const loc = dr && dr.headers ? String(dr.headers.get("Location") || "").trim() : "";
     if (dr && dr.body && dr.body.cancel) await dr.body.cancel().catch(() => {});
-    if (loc && isSafePublicUrl(loc)) return { directUrl: "", pageUrl: loc };
+    if (loc && isSafePublicUrl(loc)) {
+      const file = await s4CloudFile(loc).catch(() => "");
+      return file ? { directUrl: file, pageUrl: file } : { directUrl: "", pageUrl: loc };
+    }
     return { directUrl: "", pageUrl: clean };
   } catch {
     return { directUrl: "", pageUrl: clean };
