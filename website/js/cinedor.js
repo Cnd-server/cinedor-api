@@ -53,7 +53,15 @@ export function resolveTitle(it) {
     const files1 = (l) => (l || []).map(fileOf).filter((f) => f.src !== "s1");
     r = { ...r, streamOptions: no1(r.streamOptions), episodes: (r.episodes || []).map((e) => (e ? { ...e, streams: no1(e.streams) } : e)) };
     const eps = (r.episodes || []).filter((e) => e && e.episode > 0);
-    const playsEp = eps.some((e) => (e.streams || []).length);
+    // The API sends the first episodes with their videos and, in "seasons", how many each season has.
+    // The others are listed too (their videos and files come when they are opened), in order.
+    const have = new Set(eps.map((e) => (e.season || 1) + ":" + e.episode));
+    for (const sn of r.seasons || []) {
+      const se = Number(sn && sn.season) || 0, n = Math.min(Number(sn && sn.episodeCount) || 0, 500);
+      for (let ep = 1; se > 0 && ep <= n; ep++) if (!have.has(se + ":" + ep)) { have.add(se + ":" + ep); eps.push({ season: se, episode: ep, title: "", streams: [], downloads: [], later: true }); }
+    }
+    eps.sort((a, b) => (a.season || 1) - (b.season || 1) || a.episode - b.episode);
+    const playsEp = eps.some((e) => !e.later && (e.streams || []).length);
     const files = files1(r.downloadOptions).length + eps.reduce((n, e) => n + files1(e.downloads).length, 0);
     return {
       item: r.item || null,
@@ -62,7 +70,7 @@ export function resolveTitle(it) {
       qualities: (r.qualities || []).filter((q) => (r.streamOptions || []).concat(r.downloadOptions || [], ...eps.map((e) => (e.streams || []).concat(e.downloads || [])))
         .some((x) => x && x.src !== "s1" && String(x.quality || "").toLowerCase() === String(q).toLowerCase())),
       languages: r.languages || [],
-      episodes: eps.map((e) => ({ season: e.season || 1, episode: e.episode, title: e.title || "", plays: (e.streams || []).length > 0, files: files1(e.downloads) })),
+      episodes: eps.map((e) => ({ season: e.season || 1, episode: e.episode, title: e.title || "", plays: e.later || (e.streams || []).length > 0, files: files1(e.downloads) })),
       plays: (r.streamOptions || []).length > 0 || playsEp,
       downloads: files > 0,
       files: files1(r.downloadOptions),

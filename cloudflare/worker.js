@@ -1950,7 +1950,12 @@ function addS2StreamList(list, downloadOptions, streamOptions, se, ep, itemLang 
 
 async function resolveS2Worker(s2Path, d, epMap, seasonMap, downloadOptions, streamOptions, wantedSe = 1, onlyEp = 0) {
   const s2It = fromS2({ title: d.title, path: s2Path, poster: d.poster });
-  const rawEps = (d.episodes || []).filter((e) => e && Number(e.episode) > 0);
+  let rawEps = (d.episodes || []).filter((e) => e && Number(e.episode) > 0);
+  // A post for one season ("Dark (2017) S02 [Ep 01 Added]") often lists its episodes as season 1:
+  // they belong to the season in the post's name.
+  const postSe = seasonOf(d.title || "");
+  const rawSes = new Set(rawEps.map((e) => Number(e.season) || 1));
+  if (postSe > 1 && rawSes.size === 1 && !rawSes.has(postSe)) rawEps = rawEps.map((e) => ({ ...e, season: postSe }));
   const isS2Movie = s2Path.startsWith("/movie/") || (rawEps.length === 1 && /^movie$/i.test(String((rawEps[0] && rawEps[0].title) || "").trim()));
   if (isS2Movie || !rawEps.length || (d.streams || []).length > 0) {
     const qStreams = (isS2Movie || !rawEps.length) ? await within(s2Qualities(s2Path, 0, 0), 13000, []) : [];
@@ -2316,13 +2321,14 @@ async function resolveUniversalEpisodeWorker(src, id, se, ep, nameHint = "") {
   const epMap = new Map();
   const [s1Hits, s2Hits] = await Promise.all([
     src !== "s1" && baseName ? within(s1Search(noSeason(baseName)), 7000, []) : Promise.resolve([]),
-    src !== "s2" && baseName ? within(s2Search(noSeason(baseName)), 7000, []) : Promise.resolve([]),
+    // Server 2 has one post per season: for another season than this post's, its own post is looked up.
+    baseName && (src !== "s2" || (seasonOf(nameHint) || 1) !== seNum) ? within(s2Search(noSeason(baseName)), 7000, []) : Promise.resolve([]),
   ]);
   const wantKey = keyOf(noSeason(baseName));
   const s1Id = src === "s1" ? id : ((s1Hits.find((h) => keyOf(noSeason(h.name)) === wantKey) || {}).path || "");
   const s2Same = s2Hits.filter((h) => keyOf(noSeason(h.name)) === wantKey);
   const s2SeMatch = s2Same.find((h) => (seasonOf(h.title) || 1) === seNum) || s2Same[0];
-  const s2Id = src === "s2" ? id : ((s2SeMatch && s2SeMatch.path) || "");
+  const s2Id = src === "s2" && (seasonOf(nameHint) || 1) === seNum ? id : ((s2Same.find((h) => (seasonOf(h.title) || 1) === seNum) || {}).path || (src === "s2" ? id : (s2SeMatch && s2SeMatch.path) || ""));
   await Promise.all([
     s1Id ? (async () => {
       const d = await within(s1Detail(s1Id, seNum, epNum), 10000);
