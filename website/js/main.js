@@ -875,7 +875,8 @@ async function titlePage(src, path) {
     '<a class="btn glass" href="' + esc(appLink(it)) + '">' + icon.phone + " Open in App</a></div></div></div></article>" +
     '<section class="watch" id="watchBox" hidden><div id="inlineSlot"></div></section>' +
     (isSeries && pd ? '<section class="box"><h3>Episodes</h3>' + (seasons.length > 1 ? '<div class="chips" id="seasons" style="margin-bottom:12px"></div>' : "") + '<div class="chips" id="eps"></div></section>' : "") +
-    (hasDl ? '<section class="box" id="files"><h3>Download</h3>' +
+    (hasDl ? '<section class="box dl-box" id="files"><div class="dl-top">' + (poster ? '<div class="dl-bg" style="background-image:url(\'' + esc(thumb(poster, 240)) + '\')"></div><img src="' + esc(thumb(poster, 240)) + '" alt="" onerror="this.remove()">' : "") +
+      '<div><h3>Download</h3><p id="dlSub"></p></div></div>' +
       // Cinedor 3 (BDHD) and other files with no stream: say plainly that they are watched after downloading.
       (pd ? "" : '<div class="dl-only-note">' + icon.down + "<div><b>এই ভিডিওটি শুধু ডাউনলোড করে দেখা যাবে</b><span>অনলাইনে চালানো যাবে না। নিচের যেকোনো Quality চাপলে ডাউনলোড শুরু হবে, তারপর ফোনের প্লেয়ারে দেখো।</span></div></div>") +
       '<div id="fileList"></div></section>' : "") +
@@ -990,9 +991,16 @@ async function titlePage(src, path) {
       // Every quality, best first. "Auto" is a stream for the player, not a file.
       const fl = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()) && (!f.src || f.own || srvOn(f.src)))
         .sort((a, b) => qNum(b.quality) - qNum(a.quality) || bnFirst(a) - bnFirst(b) || s1(a) - s1(b) || (b.size ? 1 : 0) - (a.size ? 1 : 0));
-      const head = ep ? '<p class="note" style="margin:0 0 10px">Episode ' + String(ep).padStart(2, "0") + (se > 1 ? " · Season " + se : "") + "</p>" : "";
+      // The ticket header: episode, and the language when every file has the same one.
+      const langs = [...new Set(fl.map((f) => f.lang).filter(Boolean))];
+      const dlSub = document.getElementById("dlSub");
+      if (dlSub) dlSub.innerHTML = [ep ? "Episode " + String(ep).padStart(2, "0") + (se > 1 ? " · Season " + se : "") : "", fl.length > 1 ? fl.length + " files" : "",
+        langs.length === 1 ? '<i class="f-lang' + (/bangla/i.test(langs[0]) ? " bn" : "") + '">' + esc(langs[0]) + "</i>" : ""].filter(Boolean).join(" · ");
+      const tier = (q) => { const v = qNum(q); return v >= 2160 ? "4K" : v >= 1080 ? "Full HD" : v >= 720 ? "HD" : v > 0 ? "SD" : ""; };
       box.innerHTML = fl.length
-        ? head + '<div class="files">' + fl.map((f, n) => '<button class="file" type="button" data-f="' + n + '" style="width:100%;text-align:left;cursor:pointer;font:inherit;color:inherit"><div><b>' + esc(f.quality) + "</b>" + (f.lang ? ' <i class="f-lang' + (/bangla/i.test(f.lang) ? " bn" : "") + '">' + esc(f.lang) + "</i>" : "") + "<br><span>" + esc(sub(f) || "MP4") + '</span></div><span style="margin-left:auto;color:var(--red,#e50914)">' + icon.down + "</span></button>").join("") + "</div>"
+        ? '<div class="files tickets">' + fl.map((f, n) => '<button class="file tk' + (n === 0 && fl.length > 1 ? " best" : "") + '" type="button" data-f="' + n + '"><span class="tk-a"><b>' + esc(f.quality) + "</b>" +
+          (f.lang && langs.length > 1 ? ' <i class="f-lang' + (/bangla/i.test(f.lang) ? " bn" : "") + '">' + esc(f.lang) + "</i>" : "") +
+          "<span>" + esc([tier(f.quality) !== f.quality ? tier(f.quality) : "", sub(f) || "MP4"].filter(Boolean).join(" · ")) + '</span></span><span class="tk-cut"></span><span class="tk-b">' + icon.down + "GET</span></button>").join("") + "</div>"
         : '<p class="note">' + (isSeries ? "Every episode is on the download page." : "The files are on the download page.") + "</p>" +
           '<div class="actions" style="margin-top:14px"><button class="btn primary" type="button" id="dlPage">' + icon.down + " Open the download page</button></div>";
       box.querySelectorAll("[data-f]").forEach((b) => {
