@@ -634,7 +634,8 @@ function browse(key, nav, pageNo) {
   let shown = -1;
   const draw = (items, total, last) => {
     if (token !== route.token) return;
-    if (items.length !== shown) { grid.innerHTML = items.map((it) => card(it)).join("") + (last ? "" : skeletons(Math.max(0, 6 - (items.length % 6)))); shown = items.length; }
+    // The last answer always redraws, so no empty grey boxes stay behind.
+    if (items.length !== shown || (last && grid.querySelector(".skel"))) { grid.innerHTML = items.map((it) => card(it)).join("") + (last ? "" : skeletons(Math.max(0, 6 - (items.length % 6)))); shown = items.length; }
     if (last && !items.length) grid.innerHTML = '<div class="empty" style="grid-column:1/-1"><b>Nothing on this page</b>Try the next page, or another one.</div>';
     const box = document.getElementById("pagerBox");
     if (box.dataset.total === String(total)) return;
@@ -650,6 +651,8 @@ function browse(key, nav, pageNo) {
     };
   };
   catPageN(key, n, draw);
+  // A server that never answers: the grey boxes go after 25 seconds all the same.
+  setTimeout(() => { if (token === route.token) grid.querySelectorAll(".skel").forEach((x) => x.remove()); }, 25000);
 }
 
 // ---------- 18+ ----------

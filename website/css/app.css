@@ -1428,3 +1428,12 @@ body.sub main { padding-top: 10px !important; }
 .card .pic span.b-kind.b-dl svg { width: 11px; height: 11px; fill: none; stroke: #fff; stroke-width: 2.6; flex: none; }
 .card .b-row i:only-child { display: none; }
 .strip .card .pic span.b-cap { font-size: 10px !important; padding: 4px 8px !important; }
+
+/* Grids: every column the same width, whatever a card holds (a long name or note never widens one) */
+.grid > *, .strip > *, .tv-grid > * { min-width: 0; }
+.card, .card .pic, .card .b-bottom, .card .b-row { min-width: 0; max-width: 100%; }
+@media (max-width: 760px) {
+  .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .grid.big { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tv-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
