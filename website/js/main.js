@@ -626,16 +626,30 @@ function browse(key, nav, pageNo) {
   if (key === "adult" && !ageOk()) return ageGate(() => browse(key, nav, pageNo));
   setNav(nav || key);
   const n = Math.max(1, Math.floor(Number(pageNo) || 1));
-  view.innerHTML = '<div class="page-head"><h1>' + esc(c.title) + "</h1><p>" + esc(c.sub) + '</p></div><div class="pills" id="catPills"></div>' +
+  document.getElementById("pageBack").hidden = true;
+  view.innerHTML = '<section class="cat-hero"><button class="ch-back" id="chBack" type="button" aria-label="Back"><svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>' +
+    '<div class="ch-text"><h1>' + esc(c.title) + '</h1><p>' + esc(c.sub) + '</p><span class="ch-live"><i></i>Updated today' + (n > 1 ? " · page " + n : "") + '</span></div>' +
+    '<div class="ch-stack" id="chStack" aria-hidden="true"></div></section><div class="pills cat-pills" id="catPills"></div>' +
     '<div class="grid" id="grid">' + skeletons(24) + '</div><div id="pagerBox"></div>';
+  document.getElementById("chBack").onclick = () => document.getElementById("backBtn").click();
+  let stacked = false;
   document.getElementById("catPills").innerHTML = Object.entries(CATS).map(([k, v]) =>
     '<a class="pill' + (k === key ? " on" : "") + '" href="' + catHref(k) + '">' + esc(v.title) + "</a>").join("");
+  const pillRow = document.getElementById("catPills"), onPill = pillRow.querySelector(".pill.on");
+  if (onPill) pillRow.scrollLeft = onPill.offsetLeft - pillRow.offsetLeft - (pillRow.clientWidth - onPill.offsetWidth) / 2;
   const grid = document.getElementById("grid");
   const token = route.token;
   let shown = -1;
   const draw = (items, total, last) => {
     if (token !== route.token) return;
     // The last answer always redraws, so no empty grey boxes stay behind.
+    if (!stacked) {
+      const ps = items.filter((it) => it.poster).slice(0, 3);
+      if (ps.length === 3) {
+        stacked = true;
+        document.getElementById("chStack").innerHTML = [ps[1], ps[2], ps[0]].map((it) => '<img src="' + esc(thumb(it.poster, 240)) + '" alt="" loading="eager" onerror="this.remove()">').join("");
+      }
+    }
     if (items.length !== shown || (last && grid.querySelector(".skel"))) { grid.innerHTML = items.map((it) => card(it)).join("") + (last ? "" : skeletons(Math.max(0, 6 - (items.length % 6)))); shown = items.length; }
     if (last && !items.length) grid.innerHTML = '<div class="empty" style="grid-column:1/-1"><b>Nothing on this page</b>Try the next page, or another one.</div>';
     const box = document.getElementById("pagerBox");
