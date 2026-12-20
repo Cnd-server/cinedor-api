@@ -327,7 +327,7 @@ export function webStats() {
       const views = { ...(b.views || {}) }, seen = { ...(b.seen || {}) };
       for (const [k, n] of Object.entries(a.views || {})) views[k] = (views[k] || 0) + n;
       for (const [k, t] of Object.entries(a.seen || {})) if (!seen[k] || t < seen[k]) seen[k] = t;
-      return { views, seen };
+      return { views, seen, hot: a.hot || [] };
     });
     setTimeout(() => { statsP = null; }, 5 * 60000);
   }

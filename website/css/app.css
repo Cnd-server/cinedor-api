@@ -1339,3 +1339,19 @@ body.sub main { padding-top: 10px !important; }
 .card .b-left { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
 .strip .card { padding: 5px 5px 8px; border-radius: 16px; }
 .strip .card .pic { border-radius: 12px; }
+
+/* TRENDING: a dark ribbon with a teal edge, cut on the right (as on the big movie sites). */
+.card .pic span.b-trend.b-trend {
+  display: inline-flex; align-items: center; padding: 6px 16px 6px 10px; border-radius: 0 !important; border: 0 !important;
+  font-size: 10.5px; font-weight: 800; letter-spacing: 0.16em; color: #fff !important;
+  background: linear-gradient(90deg, #14d6b8 0 3px, rgba(14, 16, 22, 0.9) 3px) !important;
+  clip-path: polygon(0 0, 100% 0, calc(100% - 9px) 100%, 0 100%); box-shadow: none !important;
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+.card .b-left > .b-trend:first-child { margin: -7px 0 0 -7px; padding-top: 9px; padding-left: 12px; }
+.strip .card .pic span.b-trend.b-trend { font-size: 9px; letter-spacing: 0.12em; padding: 5px 13px 5px 8px; }
+.card .pic span.b-trend.b-trend { max-width: none !important; overflow: visible !important; text-overflow: clip !important; flex: none; padding-right: 20px; line-height: 1.1; }
+.card .b-top .b-left { flex: 0 0 auto; }
+.card .b-top .b-q { flex: 0 1 auto; min-width: 0; }
+.strip .card .pic span.b-trend.b-trend { font-size: 8.5px; letter-spacing: 0.08em; padding: 5px 15px 5px 8px; }
+.strip .card .b-left > .b-trend:first-child { padding-top: 8px; padding-left: 10px; }

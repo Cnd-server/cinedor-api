@@ -113,12 +113,16 @@ function card(it, extra = "") {
     (!rate && webOpt("rating") ? ' data-rn="' + esc(it.name) + '" data-ry="' + esc(it.year || "") + '" data-rk="' + esc(it.kind || "") + '"' : "") + ">" +
     '<div class="pic"><div class="ph">' + esc(it.name) + "</div>" + pic +
     // Top-left corner: pin, then the rating under it. Top-right: quality.
-    '<div class="b-top"><div class="b-left">' + (pin ? '<span class="b-pin">' + icon.pin + "PINNED</span>" : "") + (it.src === "s3" ? '<span class="b-dlonly">' + icon.down + "DOWNLOAD ONLY</span>" : "") + (it._tr ? '<span class="b-trend"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22c4 0 7-3 7-7 0-4-3-6.5-4-10-2 1.5-3.5 3.5-3.5 6-1-.8-1.8-2-2-3.5C6.5 9.5 5 12 5 15c0 4 3 7 7 7z"/></svg>TRENDING</span>' : "") + rate + "</div>" + (q ? '<span class="b-q">' + esc(q) + "</span>" : "") + "</div>" +
+    '<div class="b-top"><div class="b-left">' + (pin ? '<span class="b-pin">' + icon.pin + "PINNED</span>" : "") + (it.src === "s3" ? '<span class="b-dlonly">' + icon.down + "DOWNLOAD ONLY</span>" : "") + (it._tr || HOT.has(viewKey(it)) ? TREND_BADGE : "") + rate + "</div>" + (q ? '<span class="b-q">' + esc(q) + "</span>" : "") + "</div>" +
     '<div class="b-bottom">' + (cap ? '<span class="b-cap">' + esc(cap) + "</span>" : "") + '<div class="b-row">' + (lang || "<i></i>") + kind + "</div></div>" +
     (it.adult ? '<span class="b-18">18+</span>' : "") + extra + "</div>" +
     '<p class="stat" hidden></p>' +
     '<p class="name">' + esc(it.name) + (it.year ? ' <span class="yr">(' + esc(it.year) + ")</span>" : "") + "</p></a>";
 }
+// TRENDING (as on the big movie sites): titles the Admin marked, the most viewed ones and the
+// first new uploads. The most viewed list comes with the view counts, so cards drawn earlier get it then.
+const TREND_BADGE = '<span class="b-trend">TRENDING</span>';
+const HOT = new Set();
 // Views and "added" time under each card, from the Admin worker.
 const fmtViews = (n) => (n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M" : n >= 1000 ? (n / 1000).toFixed(n >= 1e4 ? 1 : 2).replace(/\.?0+$/, "") + "K" : String(n));
 function ago(ms) {
@@ -136,6 +140,12 @@ function fillStats() {
     const showV = webOpt("views"), showD = webOpt("dates");
     if (!showV && !showD) return;
     const st = await webStats();
+    (st.hot || []).forEach((k) => HOT.add(k));
+    if (HOT.size) document.querySelectorAll(".card[data-k]").forEach((a) => {
+      if (!HOT.has(a.dataset.k) || a.querySelector(".b-trend")) return;
+      const left = a.querySelector(".b-left");
+      if (left) left.insertAdjacentHTML(left.querySelector(".b-pin") ? "beforeend" : "afterbegin", TREND_BADGE);
+    });
     document.querySelectorAll(".card[data-k] .stat[hidden]").forEach((el) => {
       const k = el.parentElement.dataset.k;
       const n = showV ? (st.views || {})[k] || 0 : 0;
@@ -300,6 +310,8 @@ async function home() {
     sec.dataset.filled = "1";
     // The first posters on the page load straight away; the rest when scrolled to.
     eagerLeft = r.id === "new" ? 6 : 0;
+    const nT = r.id === "new" ? Number(((site.c || {}).trend || {}).newest ?? 4) : 0;
+    if (nT > 0) items = items.map((it, i) => (i < nT ? { ...it, _tr: 1 } : it));
     sec.querySelector(".strip, .grid").innerHTML = items.slice(0, 24).map((it) =>
       card(it, r.id === "cont" && it.pct ? '<span class="bar"><i style="width:' + Math.round(it.pct * 100) + '%"></i></span>' : "")).join("");
     if (final && r.id !== "cont") { keep[r.id] = items.slice(0, 24).map(slim); store.set("cd_home", { ...store.get("cd_home", {}), ...keep }); }
