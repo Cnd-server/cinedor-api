@@ -30,6 +30,7 @@ const icon = {
   phone: '<svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>',
   tv: '<svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="m8 2 4 4 4-4"/></svg>',
   right: '<svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>',
+  left: '<svg viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg>',
   eye: '<svg viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
   pin: '<svg viewBox="0 0 24 24"><path d="M9 4h6l-1 5 3 3v2H7v-2l3-3zM12 14v7"/></svg>',
   star: '<svg viewBox="0 0 24 24"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg>',
@@ -298,6 +299,14 @@ async function home() {
     '<section class="row" id="row-' + r.id + '"><div class="row-head"><h3>' + esc(r.title) + "</h3>" + (r.id === "new" ? '<span class="count" id="newCount" hidden></span>' : "") +
     (r.more ? '<a href="' + r.more + '">VIEW ALL' + icon.right + "</a>" : "") +
     '</div><div class="' + (r.grid ? "grid big" : "strip") + '">' + skeletons(r.grid ? 6 : 8) + "</div></section>").join("");
+  // Explore at the bottom: pages, collections, categories, genres and languages.
+  if (rowOn("explore") && siteMode() !== "site") {
+    rows.insertAdjacentHTML("afterend", exploreHTML(""));
+    const ex = document.getElementById("explore");
+    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); fillWorlds(); } }, { rootMargin: "400px" });
+    io.observe(ex);
+    route.cleanup = () => io.disconnect();
+  }
   // Each row shows what it had last visit at once (saved in this browser), then the fresh list.
   const saved = store.get("cd_home", {});
   const keep = {};
@@ -328,6 +337,8 @@ async function home() {
   Promise.all([s2List(1).then((r) => r.total || 0).catch(() => 0), s1Total().catch(() => 0)]).then(([a, b]) => {
     const el = document.getElementById("newCount");
     const n = Math.max(a, b);
+    const pg = document.getElementById("exPages");
+    if (pg && n > 0) pg.textContent = Math.max(2, Math.ceil(n / 24)).toLocaleString("en-US");
     if (el && n > 100) { el.textContent = (n >= 1e5 ? Math.floor(n / 1000) * 1000 : Math.floor(n / 100) * 100).toLocaleString("en-US") + "+ titles"; el.hidden = false; }
   });
   // (No sliding poster banner on top: the user asked for none.)
@@ -760,12 +771,21 @@ const within = (p, ms) => Promise.race([Promise.resolve(p).catch(() => null), ne
 async function titlePage(src, path) {
   setNav("");
   const base = known.get(src + ":" + path) || store.get("cd_list", []).concat(store.get("cd_cont", [])).find((x) => x.src === src && x.path === path);
-  view.innerHTML = '<div class="detail"><div class="detail-in"><div class="skel"></div><div><div class="spin" style="margin:60px auto"></div></div></div></div>';
+  // Shown at once from what the poster already had (name, poster, year); the videos fill in after.
+  const quick = base ? siteShow(canon(base)) : null;
+  view.innerHTML = quick
+    ? '<article class="detail quick"><div class="bg" style="background-image:url(\'' + esc(thumb(quick.poster || "", 240)) + '\')"></div><div class="detail-in">' +
+      (quick.poster ? '<img class="poster" src="' + esc(thumb(quick.poster, 520)) + '" alt="" referrerpolicy="no-referrer" onerror="this.classList.add(\'gone\')">' : '<div class="poster"></div>') +
+      '<div><span class="tag">' + esc(quick.kind === "movie" ? "Movie" : kindLabel[quick.kind] || "Title") + "</span><h1>" + esc(quick.name) + "</h1>" +
+      '<div class="meta">' + [quick.year, quick.dub ? (langBn(quick.lang) + " Dubbed").trim() : langBn(quick.lang)].filter(Boolean).map((m) => '<span class="tag">' + esc(m) + "</span>").join("") + "</div>" +
+      '<div class="actions"><span class="btn red loading-btn"><span class="spin sm"></span> Finding the video on every server…</span></div></div></div></article>'
+    : '<div class="detail"><div class="detail-in"><div class="skel"></div><div><div class="spin" style="margin:60px auto"></div></div></div></div>';
   const token = route.token;
   let it = base, d = null, api = null, rtDirect = null;
   // Everything comes from the Cinedor API: the story, the episodes, the player and the download page.
   // No real video address ever reaches this page.
   const ask = it || { src, id: path, path, title: "", name: "", year: "", kind: path.startsWith("/series/") ? "series" : "movie" };
+  isAdultTitle(ask).catch(() => {}); // the 18+ list loads while the API answers, not after
   api = WEB_PLAY ? await within(resolveTitle(ask), 30000) : null;
   if (api && api.item) {
     const x = api.item;
@@ -846,7 +866,18 @@ async function titlePage(src, path) {
     const row = document.getElementById("audioRow");
     const line = (label, l) => l.length ? "<span><b>" + label + ":</b> " + esc(l.slice(0, 8).join(", ")) + "</span>" : "";
     if (row && (dubs.length || subs.length)) row.insertAdjacentHTML("beforeend", '<p class="note app-langs">In the Cinedor app ' + line("Dub", dubs) + line("Sub", subs) + "</p>");
-    const cast = m.cast || [];
+    // One card per person: a host or actor listed for several roles shows once, with the roles together.
+    const byName = new Map();
+    for (const c of m.cast || []) {
+      if (!c || !c.name) continue;
+      const k = c.name.trim().toLowerCase();
+      const role = String(c.role || "").replace(/^self\s*-\s*/i, "").trim();
+      const have = byName.get(k);
+      if (!have) { byName.set(k, { ...c, roles: role ? [role] : [] }); continue; }
+      if (role && !have.roles.includes(role)) have.roles.push(role);
+      if (!have.photo && c.photo) have.photo = c.photo;
+    }
+    const cast = [...byName.values()].map((c) => ({ ...c, role: c.roles.join(", ") || c.role || "" }));
     const box = document.getElementById("castBox");
     if (box && cast.length) {
       document.getElementById("castRow").innerHTML = cast.map((c) => '<div class="person"><span class="face">' +
@@ -1325,6 +1356,7 @@ function router() {
   if (!parts.length) home();
   else if (["movies", "series", "anime", "bangla"].includes(parts[0])) browse(parts[0], undefined, q.get("p"));
   else if (parts[0] === "c") browse(parts[1], "", q.get("p"));
+  else if (parts[0] === "x" && parts.length >= 3) explorePage(parts[1], parts[2], q.get("p"));
   else if (parts[0] === "search") search(q.get("q") || "");
   else if (parts[0] === "t" && parts.length >= 3) titlePage(parts[1], decodeURIComponent(parts.slice(2).join("/")));
   else if (parts[0] === "tv") { if (partOn("liveTv")) tvPage(q.get("g") || ""); else notFound(); }
@@ -1391,3 +1423,160 @@ document.addEventListener("click", (e) => {
     }
   } else { a.href = url; a.target = "_blank"; }
 }, true);
+
+// ---------- Explore (bottom of Home): pages, collections, categories, genres, languages ----------
+// The lists come from Cinedor 4 (its site sorts every title by genre, language, category and collection);
+// a title page still looks for the same film on every server.
+// Small round flags, drawn (no emoji). Each is a 24×24 picture made round in CSS.
+const FL = (body) => '<svg class="flag" viewBox="0 0 24 24" aria-hidden="true">' + body + "</svg>";
+const hS = (...c) => c.map((x, i) => '<rect y="' + (24 / c.length) * i + '" width="24" height="' + (24 / c.length + 0.3) + '" fill="' + x + '"/>').join("");
+const vS = (...c) => c.map((x, i) => '<rect x="' + (24 / c.length) * i + '" width="' + (24 / c.length + 0.3) + '" height="24" fill="' + x + '"/>').join("");
+const nordic = (bg, cr, inner) => '<rect width="24" height="24" fill="' + bg + '"/><rect x="6" width="5" height="24" fill="' + cr + '"/><rect y="9.5" width="24" height="5" fill="' + cr + '"/>' + (inner ? '<rect x="7.4" width="2.2" height="24" fill="' + inner + '"/><rect y="10.9" width="24" height="2.2" fill="' + inner + '"/>' : "");
+const star = (cx, cy, r, fill) => { let d = ""; for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + (i * Math.PI) / 5, rr = i % 2 ? r * 0.42 : r; d += (i ? "L" : "M") + (cx + rr * Math.cos(a)).toFixed(2) + " " + (cy + rr * Math.sin(a)).toFixed(2); } return '<path d="' + d + 'Z" fill="' + fill + '"/>'; };
+const FLAGS = {
+  in: hS("#ff9933", "#fff", "#138808") + '<circle cx="12" cy="12" r="2.6" fill="none" stroke="#000080" stroke-width="0.9"/>',
+  bd: '<rect width="24" height="24" fill="#006a4e"/><circle cx="10.8" cy="12" r="5.4" fill="#f42a41"/>',
+  us: hS("#b22234", "#fff", "#b22234", "#fff", "#b22234", "#fff", "#b22234") + '<rect width="12" height="12" fill="#3c3b6e"/><circle cx="3.5" cy="3.5" r=".8" fill="#fff"/><circle cx="7.5" cy="3.5" r=".8" fill="#fff"/><circle cx="5.5" cy="6.5" r=".8" fill="#fff"/><circle cx="3.5" cy="9" r=".8" fill="#fff"/><circle cx="7.5" cy="9" r=".8" fill="#fff"/>',
+  cn: '<rect width="24" height="24" fill="#de2910"/>' + star(7, 8, 4, "#ffde00") + star(13, 4.5, 1.3, "#ffde00") + star(15.5, 8, 1.3, "#ffde00") + star(15.5, 12, 1.3, "#ffde00") + star(13, 15, 1.3, "#ffde00"),
+  kr: '<rect width="24" height="24" fill="#fff"/><path d="M7 12a5 5 0 0 1 10 0z" fill="#cd2e3a"/><path d="M7 12a5 5 0 0 0 10 0z" fill="#0047a0"/><g stroke="#000" stroke-width="1.2"><path d="M3 5l3 3M2 7l3 3M18 16l3 3M19 14l3 3M18 8l3-3M19 10l3-3M3 19l3-3M2 17l3-3"/></g>',
+  jp: '<rect width="24" height="24" fill="#fff"/><circle cx="12" cy="12" r="5.5" fill="#bc002d"/>',
+  sa: '<rect width="24" height="24" fill="#006c35"/><rect x="5" y="9" width="14" height="2" rx="1" fill="#fff"/><rect x="6" y="14" width="12" height="1.3" fill="#fff"/>',
+  cz: hS("#fff", "#d7141a") + '<path d="M0 0l13 12L0 24z" fill="#11457e"/>',
+  dk: nordic("#c8102e", "#fff"), no: nordic("#ba0c2f", "#fff", "#00205b"), se: nordic("#006aa7", "#fecc00"),
+  ph: hS("#0038a8", "#ce1126") + '<path d="M0 0l13 12L0 24z" fill="#fff"/>' + star(4.5, 12, 2.2, "#fcd116"),
+  fr: vS("#0055a4", "#fff", "#ef4135"), it: vS("#009246", "#fff", "#ce2b37"),
+  de: hS("#000", "#dd0000", "#ffce00"), hu: hS("#ce2939", "#fff", "#477050"), id: hS("#ce1126", "#fff"), pl: hS("#fff", "#dc143c"), ru: hS("#fff", "#0039a6", "#d52b1e"),
+  ir: hS("#239f40", "#fff", "#da0000") + '<circle cx="12" cy="12" r="2" fill="none" stroke="#da0000" stroke-width="1"/>',
+  pt: '<rect width="24" height="24" fill="#ff0000"/><rect width="9.6" height="24" fill="#006600"/><circle cx="9.6" cy="12" r="3.6" fill="#ffcc00"/><circle cx="9.6" cy="12" r="2.2" fill="#ff0000"/>',
+  es: hS("#aa151b", "#f1bf00", "#f1bf00", "#aa151b"),
+  th: hS("#a51931", "#fff", "#2d2a4a", "#2d2a4a", "#fff", "#a51931"),
+  tr: '<rect width="24" height="24" fill="#e30a17"/><circle cx="10" cy="12" r="5" fill="#fff"/><circle cx="11.3" cy="12" r="4" fill="#e30a17"/>' + star(16, 12, 2.4, "#fff"),
+  pk: '<rect width="24" height="24" fill="#01411c"/><rect width="6" height="24" fill="#fff"/><circle cx="15" cy="12" r="5" fill="#fff"/><circle cx="16.4" cy="10.8" r="4.2" fill="#01411c"/>' + star(18, 9, 1.6, "#fff"),
+  vn: '<rect width="24" height="24" fill="#da251d"/>' + star(12, 12.5, 6, "#ffff00"),
+  va: vS("#ffe000", "#fff") + '<circle cx="17" cy="12" r="2.4" fill="none" stroke="#c9a227" stroke-width="1"/>',
+  gb: '<rect width="24" height="24" fill="#012169"/><path d="M0 0l24 24M24 0L0 24" stroke="#fff" stroke-width="4"/><path d="M0 0l24 24M24 0L0 24" stroke="#c8102e" stroke-width="1.6"/><path d="M12 0v24M0 12h24" stroke="#fff" stroke-width="6"/><path d="M12 0v24M0 12h24" stroke="#c8102e" stroke-width="3.4"/>',
+};
+const flag = (c) => FL(FLAGS[c] || '<rect width="24" height="24" fill="#2a2f3a"/>');
+// Line icons for genres and the parts that are not a country.
+const GI = (d, color) => '<svg class="gi" viewBox="0 0 24 24" aria-hidden="true" style="color:' + color + '">' + d + "</svg>";
+const G = {
+  action: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>',
+  adventure: '<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/>',
+  animation: '<circle cx="12" cy="5" r="2"/><path d="M12 7v6M8 21l4-8 4 8M6 10h12"/>',
+  biographical: '<path d="M4 5a2 2 0 0 1 2-2h12v16H6a2 2 0 0 0-2 2zM4 19V5M9 7h6"/>',
+  comedy: '<circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2.5 4 2.5 4-2.5 4-2.5M9 9h.01M15 9h.01"/>',
+  crime: '<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/>',
+  documentary: '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3"/>',
+  drama: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5"/>',
+  family: '<circle cx="8" cy="7" r="3"/><circle cx="17" cy="9" r="2.4"/><path d="M2 20a6 6 0 0 1 12 0M14 20a4 4 0 0 1 8 0"/>',
+  fantasy: '<path d="m5 19 9-9M14 4l1 3 3 1-3 1-1 3-1-3-3-1 3-1zM19 13l.6 1.4L21 15l-1.4.6L19 17l-.6-1.4L17 15l1.4-.6z"/>',
+  historical: '<path d="M3 21h18M5 21V10M9 21V10M15 21V10M19 21V10M2 10l10-6 10 6z"/>',
+  horror: '<path d="M12 3a7 7 0 0 0-7 7v10l2.5-2 2.5 2 2-2 2 2 2.5-2 2.5 2V10a7 7 0 0 0-7-7zM9 10h.01M15 10h.01"/>',
+  music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+  mystery: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6V14M12 17h.01"/>',
+  romance: '<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/>',
+  scifi: '<path d="M12 3 3 20h18z"/><path d="M12 10v4M12 17h.01"/>',
+  sports: '<path d="M8 4h8v5a4 4 0 0 1-8 0zM5 5H3v2a3 3 0 0 0 3 3M19 5h2v2a3 3 0 0 1-3 3M12 13v4M8 21h8M10 17h4"/>',
+  superhero: '<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16h.01"/>',
+  suspense: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  thriller: '<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16h.01"/>',
+  war: '<path d="M12 2v20M5 9l7-3 7 3M3 15l9-3 9 3"/>',
+  tv: '<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8"/>',
+  live: '<circle cx="12" cy="12" r="3"/><path d="M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>',
+  book: '<path d="M4 4h12a4 4 0 0 1 4 4v12H8a4 4 0 0 1-4-4z"/>',
+  ninja: '<circle cx="12" cy="8" r="4"/><path d="M5 21a7 7 0 0 1 14 0M3 8h18"/>',
+  headphones: '<path d="M3 18v-6a9 9 0 0 1 18 0v6"/><rect x="2" y="15" width="5" height="6" rx="1.5"/><rect x="17" y="15" width="5" height="6" rx="1.5"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  dot: '<circle cx="12" cy="12" r="5" fill="currentColor" stroke="none"/>',
+};
+const GENRES = [["action", "Action", "#38bdf8"], ["adventure", "Adventure", "#34d399"], ["animation", "Animation", "#fbbf24"], ["biographical", "Biographical", "#fbbf24"],
+  ["comedy", "Comedy", "#fbbf24"], ["crime", "Crime", "#c084fc"], ["documentary", "Documentary", "#22d3ee"], ["drama", "Drama", "#f472b6"], ["family", "Family", "#60a5fa"],
+  ["fantasy", "Fantasy", "#a78bfa"], ["historical", "Historical", "#fbbf24"], ["horror", "Horror", "#f87171"], ["music", "Music", "#34d399"], ["musical", "Musical", "#34d399", "music"],
+  ["mystery", "Mystery", "#a78bfa"], ["romance", "Romance", "#fb7185"], ["sci-fi", "Sci-Fi", "#60a5fa", "scifi"], ["sports", "Sports", "#fbbf24"], ["superhero", "Superhero", "#38bdf8"],
+  ["suspense", "Suspense", "#fb923c"], ["thriller", "Thriller", "#facc15"], ["war", "War", "#94a3b8"]];
+const LANGS = [["arabic", "Arabic", "sa"], ["assamese", "Assamese", "in"], ["bengali", "Bengali", "bd"], ["chinese", "Chinese", "cn"], ["czech", "Czech", "cz"], ["danish", "Danish", "dk"],
+  ["dual-audio", "Dual Audio", "", "headphones"], ["english", "English", "us"], ["filipino", "Filipino", "ph"], ["french", "French", "fr"], ["german", "German", "de"], ["gujrati", "Gujrati", "in"],
+  ["hindi", "Hindi", "in"], ["hungarian", "Hungarian", "hu"], ["indonesian", "Indonesian", "id"], ["italian", "Italian", "it"], ["japanese", "Japanese", "jp"], ["kannada", "Kannada", "in"],
+  ["korean", "Korean", "kr"], ["latin", "Latin", "va"], ["malayalam", "Malayalam", "in"], ["mandarin", "Mandarin", "cn"], ["marathi", "Marathi", "in"], ["multi-audio", "Multi Audio", "", "globe"],
+  ["norwegian", "Norwegian", "no"], ["oriya", "Oriya", "in"], ["others", "Others", "", "globe"], ["panjabi", "Panjabi", "in"], ["persian", "Persian", "ir"], ["polish", "Polish", "pl"],
+  ["portuguese", "Portuguese", "pt"], ["russian", "Russian", "ru"], ["spanish", "Spanish", "es"], ["swedish", "Swedish", "se"], ["tagalog", "Tagalog", "ph"], ["tamil", "Tamil", "in"],
+  ["telugu", "Telugu", "in"], ["thai", "Thai", "th"], ["turkish", "Turkish", "tr"], ["urdu", "Urdu", "pk"], ["vietnamese", "Vietnamese", "vn"]];
+// Categories: the site's own pages where it has one (they search every server), else Cinedor 4's.
+const ECATS = [["#/c/hollywood", "Hollywood", flag("us")], ["#/x/category/bollywood", "Bollywood", flag("in")], ["#/c/south", "South Indian", flag("in")],
+  ["#/x/category/chinese", "Chinese", flag("cn")], ["#/c/korean", "Korean", flag("kr")], ["#/x/category/web-series", "Web Series", GI(G.tv, "#a78bfa")],
+  ["#/bangla", "Bangla", flag("bd")], ["#/c/dubbed", "Bangla Dubbed", flag("bd")], ["#/series", "Series", GI(G.book, "#60a5fa")], ["#/anime", "Anime", GI(G.ninja, "#fbbf24")]];
+const COLLECTIONS = [
+  ["marvel-mcu", "Marvel - MCU", "Marvel is a global entertainment powerhouse built on the legacy of Marvel Comics: the Avengers, Spider-Man, Iron Man and the whole MCU."],
+  ["dc", "DC", "DC Comics is one of the largest and oldest American comic book publishers: Batman, Superman, Wonder Woman, the Justice League and more."],
+];
+const EXPLORE_NAMES = { genre: Object.fromEntries(GENRES.map((g) => [g[0], g[1]])), language: Object.fromEntries(LANGS.map((l) => [l[0], l[1]])),
+  category: { bollywood: "Bollywood", chinese: "Chinese", "web-series": "Web Series", "south-indian": "South Indian", korean: "Korean", hollywood: "Hollywood" },
+  collection: Object.fromEntries(COLLECTIONS.map((c) => [c[0], c[1]])) };
+const exHead = (ic, title, extra = "") => '<div class="ex-head"><span class="ex-ic">' + ic + "</span><h3>" + esc(title) + "</h3>" + extra + "</div>";
+const btn = (href, ic, label) => '<a class="ex-btn" href="' + href + '">' + ic + "<span>" + esc(label) + "</span></a>";
+function exploreHTML(pages) {
+  const s4 = srvOn("s4");
+  return '<section class="explore" id="explore">' +
+    '<nav class="ex-pager" aria-label="Pages"><span class="ex-pg off">' + icon.left + "Prev</span><span class=\"ex-pg on\">1</span><span class=\"ex-of\">of <b id=\"exPages\">" + (pages || "…") + '</b></span><a class="ex-pg" href="#/c/new?p=2">Next' + icon.right + "</a></nav>" +
+    (s4 ? '<div class="ex-box"><div class="ex-title"><i></i><div><h3>Collection Worlds <span class="ex-tag">UNIVERSES</span></h3><p>Movies, series and anime from the big cinematic worlds</p></div></div>' +
+      COLLECTIONS.map(([slug, name, about]) => '<a class="ex-world" href="#/x/collection/' + slug + '" data-world="' + slug + '"><div class="ex-wpic"></div><b>' + esc(name) + "</b><p>" + esc(about) + '</p><div class="ex-counts"><span data-n="movie">' + GI(G.tv, "#38d0f0") + '<em>…</em> Movies</span><span data-n="series">' + GI(G.book, "#38d0f0") + '<em>…</em> Series</span><span data-n="anime">' + GI(G.ninja, "#38d0f0") + '<em>…</em> Anime</span></div><span class="ex-total"><em>…</em> Total</span></a>').join("") + "</div>" : "") +
+    '<div class="ex-box">' + exHead(GI('<path d="m12 3 9 5-9 5-9-5zM3 13l9 5 9-5"/>', "#a78bfa"), "Categories") + '<div class="ex-grid">' + ECATS.map(([h, l, ic]) => btn(h, ic, l)).join("") + "</div></div>" +
+    (s4 ? '<div class="ex-box">' + exHead(GI('<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8zM7.5 7.5h.01"/>', "#fbbf24"), "Genres") +
+      '<div class="ex-grid sm">' + GENRES.map(([slug, l, c, k]) => btn("#/x/genre/" + slug, GI(G[k || slug] || G.dot, c), l)).join("") + "</div></div>" +
+      '<div class="ex-box">' + exHead(GI('<path d="M4 5h8M8 3v2M5.5 5c0 4 3 7 6.5 8M10.5 5c-.5 3-3 6.5-6.5 8M13 21l4-10 4 10M14.5 18h5"/>', "#38d0f0"), "Languages") +
+      '<div class="ex-grid sm">' + LANGS.map(([slug, l, f, k]) => btn("#/x/language/" + slug, f ? flag(f) : GI(G[k], "#38d0f0"), l)).join("") + "</div></div>" : "") +
+    "</section>";
+}
+// Collection cards: a poster and how many movies, series and anime (counted over its pages).
+async function fillWorlds() {
+  await Promise.all(COLLECTIONS.map(async ([slug]) => {
+    const card = document.querySelector('.ex-world[data-world="' + slug + '"]');
+    if (!card) return;
+    const all = [];
+    for (let p = 1; p <= 8; p++) {
+      let r = await s4List("/collection/" + slug, p).catch(() => ({ items: [], more: false }));
+      // A slow answer on the first page: ask once more before showing 0.
+      if (p === 1 && !r.items.length) { await new Promise((ok) => setTimeout(ok, 1500)); r = await s4List("/collection/" + slug, p).catch(() => ({ items: [], more: false })); }
+      all.push(...r.items);
+      if (!r.more) break;
+    }
+    if (!card.isConnected) return;
+    const n = { movie: 0, series: 0, anime: 0 };
+    for (const it of all) n[it.kind === "anime" ? "anime" : it.kind === "movie" ? "movie" : "series"]++;
+    card.querySelectorAll("[data-n]").forEach((el) => { el.querySelector("em").textContent = n[el.dataset.n]; });
+    card.querySelector(".ex-total em").textContent = all.length;
+    const pics = all.filter((x) => x.poster).slice(0, 3);
+    card.querySelector(".ex-wpic").innerHTML = pics.map((x) => '<img src="' + esc(thumb(x.poster, 160)) + '" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">').join("");
+  }));
+}
+// One genre, language, category or collection: Cinedor 4's list, page by page.
+async function explorePage(group, slug, pageNo) {
+  const name = (EXPLORE_NAMES[group] || {})[slug];
+  if (!name || !srvOn("s4")) return notFound();
+  setNav("");
+  const n = Math.max(1, Math.floor(Number(pageNo) || 1));
+  const word = { genre: "Genre", language: "Language", category: "Category", collection: "Collection" }[group];
+  view.innerHTML = '<div class="page-head"><h1>' + esc(name) + "</h1><p>" + word + " · page " + n + '</p></div><div class="grid" id="grid">' + skeletons(24) + '</div><div id="pagerBox"></div>';
+  const token = route.token;
+  const r = await s4List("/" + group + "/" + slug, n).catch(() => ({ items: [], more: false }));
+  if (token !== route.token) return;
+  const items = merge(r.items).filter((x) => !x.adult || partOn("adult"));
+  remember(items);
+  document.getElementById("grid").innerHTML = items.length ? items.map((it) => card(it)).join("") : '<div class="empty" style="grid-column:1/-1"><b>Nothing here yet</b>Try another one.</div>';
+  const href = (x) => "#/x/" + group + "/" + slug + "?p=" + x;
+  document.getElementById("pagerBox").innerHTML = '<nav class="ex-pager">' +
+    (n > 1 ? '<a class="ex-pg" href="' + href(n - 1) + '">' + icon.left + "Prev</a>" : '<span class="ex-pg off">' + icon.left + "Prev</span>") +
+    '<span class="ex-pg on">' + n + "</span>" +
+    (r.more ? '<a class="ex-pg" href="' + href(n + 1) + '">Next' + icon.right + "</a>" : '<span class="ex-pg off">Next' + icon.right + "</span>") + "</nav>";
+}
+
+// A finger on a poster: the API starts looking for its videos before the page opens.
+view.addEventListener("pointerdown", (e) => {
+  const a = e.target.closest && e.target.closest('a.card[href^="#/t/"]');
+  if (!a || !WEB_PLAY) return;
+  const m = a.getAttribute("href").match(/^#\/t\/([^/]+)\/(.+)$/);
+  if (!m) return;
+  const src = m[1], path = decodeURIComponent(m[2]);
+  const it = known.get(src + ":" + path);
+  if (it) resolveTitle(it).catch(() => {});
+}, { passive: true });

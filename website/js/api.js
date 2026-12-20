@@ -385,7 +385,7 @@ async function adultSet() {
     if (ids.length) { ids.forEach((i) => adult.add(i)); store.set("cd_adult", { at: Date.now(), ids: [...adult] }); }
     return adult;
   });
-  adultLoading = Promise.race([fetchIt, new Promise((ok) => setTimeout(() => ok(adult), saved ? 1500 : 9000))])
+  adultLoading = Promise.race([fetchIt, new Promise((ok) => setTimeout(() => ok(adult), saved ? 1500 : 4000))])
     .finally(() => { adultLoading = null; });
   return adultLoading;
 }
