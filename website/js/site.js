@@ -30,7 +30,9 @@ function applyName() {
   document.querySelectorAll(".foot-app b, .foot-bottom span").forEach((el) => {
     if (!el.children.length && /Cinedor/.test(el.textContent)) el.textContent = el.textContent.replace(/Cinedor/g, name);
   });
-  const fy = document.querySelector(".foot-bottom > span:first-child");
+  const fn = document.querySelector(".foot-name");
+  if (fn) fn.textContent = name.toUpperCase();
+  const fy = document.querySelector(".foot-copy > span:first-child");
   if (fy && fy.firstChild && fy.firstChild.nodeType === 3) fy.firstChild.textContent = "© ";
   if (fy && fy.lastChild && fy.lastChild.nodeType === 3) fy.lastChild.textContent = " " + name;
 }

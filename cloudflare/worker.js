@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.5.8";
+const VERSION = "3.5.9";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -4299,6 +4299,22 @@ video::-webkit-media-controls{display:none!important}
 
   // ---------- loading a copy ----------
   function labelOf(s){ return (s.quality || 'HD') + (s.language ? ' · ' + s.language : ''); }
+  // The language of a copy, in plain words ("Hindi", "Bangla", "Original"): dubs come as separate copies.
+  function langOf(s){
+    var l = String((s && s.language) || '').trim();
+    if(!l) return '';
+    if(/original/i.test(l)) return 'Original';
+    if(/dual|multi/i.test(l)) return /multi/i.test(l) ? 'Multi Audio' : 'Dual Audio';
+    l = l.replace(/\bbengali\b/i, 'Bangla').replace(/\b(org(inal)?|dubbed|dub|audio)\b/gi, '').replace(/\s+/g, ' ').trim();
+    return l ? l.charAt(0).toUpperCase() + l.slice(1) : '';
+  }
+  function dubList(){ var seen = [], out = []; streams.forEach(function(s){ var l = langOf(s); if(l && seen.indexOf(l) < 0){ seen.push(l); out.push(l); } }); return out.length > 1 ? out : []; }
+  // The copy of one language closest to the quality playing now.
+  function pickLang(l){
+    var want = cur ? (parseInt(String(cur.quality).match(/\d{3,4}/) || [0], 10) || 0) : 0, best = -1, bd = 1e9;
+    streams.forEach(function(s, i){ if(langOf(s) !== l) return; var q = parseInt(String(s.quality).match(/\d{3,4}/) || [0], 10) || 0; var d = Math.abs(q - want) + (s.type === 'hls' && cur && cur.type !== 'hls' ? 1 : 0); if(d < bd){ bd = d; best = i; } });
+    return best;
+  }
   function shortQ(s){ var m = String(s.quality || '').match(/\\d{3,4}p|4k|best|auto|hd/i); return m ? m[0].toUpperCase().replace('P', 'p') : (s.quality || 'HD'); }
   function loadStream(st, useProxy){
     if(!st) return;
@@ -4483,12 +4499,12 @@ video::-webkit-media-controls{display:none!important}
     if(!sheet.classList.contains('off')) drawSheet(sheet._page);
     tell();
   }
-  function tell(){ if(!SITE || window.parent === window) return; try { window.parent.postMessage({ cdp: 'state', q: qName(), hasQ: streams.length > 1 || levelList().length > 0, rate: v.playbackRate, subs: textList().length, audio: audioList().length }, '*'); } catch (e) {} }
+  function tell(){ if(!SITE || window.parent === window) return; try { window.parent.postMessage({ cdp: 'state', q: qName(), hasQ: streams.length > 1 || levelList().length > 0, rate: v.playbackRate, subs: textList().length, audio: audioList().length, dubs: dubList().length || audioList().length, lang: langOf(cur) || ((audioList().filter(function(x){ return x.on; })[0] || {}).name || '') }, '*'); } catch (e) {} }
   v.addEventListener('ratechange', tell);
   window.addEventListener('message', function(e){
     if(e.source !== window.parent) return;
     var d = e.data || {}; if(typeof d !== 'object' || !d.cdp) return;
-    if(d.cdp === 'open'){ var pg = ['main','quality','speed','audio','subs'].indexOf(d.page) >= 0 ? d.page : 'main'; if(!sheet.classList.contains('off') && sheet._page === pg) closeSheet(); else openSheet(pg); }
+    if(d.cdp === 'open'){ var pg = ['main','quality','speed','audio','subs','dub'].indexOf(d.page) >= 0 ? d.page : 'main'; if(pg === 'dub' && !dubList().length) pg = audioList().length ? 'audio' : 'main'; if(!sheet.classList.contains('off') && sheet._page === pg) closeSheet(); else openSheet(pg); }
     else if(d.cdp === 'hello') tell();
   });
   function item(label, value, fn, on){ var b = document.createElement('button'); b.className = 'it' + (on ? ' on' : ''); b.innerHTML = (on != null ? '<span class="ck">' + svg('check') + '</span>' : '') + '<span></span>' + (value != null ? '<span class="v"></span>' : ''); b.children[on != null ? 1 : 0].textContent = label; if(value != null){ var vv = b.querySelector('.v'); vv.textContent = value; vv.insertAdjacentHTML('beforeend', svg('chev')); } b.onclick = function(e){ e.stopPropagation(); fn(); }; return b; }
@@ -4499,7 +4515,9 @@ video::-webkit-media-controls{display:none!important}
     var a = audioList(), lv = levelList(), tx = textList();
     if(page === 'main'){
       if(streams.length > 1 || lv.length) sheet.appendChild(item('Quality', qName() || '—', function(){ drawSheet('quality'); }));
-      if(a.length) sheet.appendChild(item('Audio', (a.filter(function(x){ return x.on; })[0] || {}).name || '—', function(){ drawSheet('audio'); }));
+      var dl2 = dubList();
+      if(dl2.length) sheet.appendChild(item('Audio / Dub', langOf(cur) || '—', function(){ drawSheet('dub'); }));
+      if(a.length) sheet.appendChild(item(dl2.length ? 'Audio track' : 'Audio', (a.filter(function(x){ return x.on; })[0] || {}).name || '—', function(){ drawSheet('audio'); }));
       sheet.appendChild(item('Speed', v.playbackRate === 1 ? 'Normal' : v.playbackRate + '×', function(){ drawSheet('speed'); }));
       if(tx.length) sheet.appendChild(item('Subtitles', (tx.filter(function(x){ return x.on; })[0] || { name: 'Off' }).name, function(){ drawSheet('subs'); }));
       sheet.appendChild(item('Screen', wrap.classList.contains('fill') ? 'Fill' : 'Fit', function(){ wrap.classList.toggle('fill'); drawSheet('main'); }));
@@ -4514,6 +4532,9 @@ video::-webkit-media-controls{display:none!important}
         if(lv.length) sheet.appendChild(sub('Other copies'));
         streams.forEach(function(s, i){ sheet.appendChild(item(labelOf(s) + (isHevc(s) && !hevcOk ? ' (may not show)' : ''), null, function(){ closeSheet(); if(s !== cur) switchTo(i); }, s === cur)); });
       }
+    } else if(page === 'dub'){
+      sheet.appendChild(head('Audio / Dub'));
+      dubList().forEach(function(l){ sheet.appendChild(item(l, null, function(){ closeSheet(); try { localStorage.setItem('cd_lang', l); } catch (e) {} var i = pickLang(l); if(i >= 0 && streams[i] !== cur) switchTo(i); }, langOf(cur) === l)); });
     } else if(page === 'audio'){
       sheet.appendChild(head('Audio'));
       a.forEach(function(x){ sheet.appendChild(item(x.name, null, function(){ hls.audioTrack = x.i; closeSheet(); }, x.on)); });
@@ -4566,6 +4587,9 @@ video::-webkit-media-controls{display:none!important}
   if(!streams.length && data.episodes && data.episodes[0]){ streams = playable(data.episodes[0].streams); }
   if(!streams.length){ showMsg('No playable copy of this video was found. Try the download, or the Cinedor app.'); return; }
   if(!hevcOk) streams = streams.filter(function(s){ return !isHevc(s); }).concat(streams.filter(isHevc));
+  // The language chosen last time (or asked for with &lang=) plays first when this film has it.
+  var wantLang = ''; try { wantLang = langOf({ language: p.get('lang') || localStorage.getItem('cd_lang') || '' }); } catch (e) {}
+  if(wantLang && dubList().indexOf(wantLang) >= 0){ var mine = streams.filter(function(s){ return langOf(s) === wantLang; }); streams = mine.concat(streams.filter(function(s){ return langOf(s) !== wantLang; })); }
   msg.style.display = 'none';
   loadStream(streams[0], proxyMode === 'always' || streams[0].src === 's1');
   poke();

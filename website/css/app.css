@@ -1437,3 +1437,14 @@ body.sub main { padding-top: 10px !important; }
   .grid.big { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tv-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+@media (max-width: 420px) { .embed-box .srv.p-tools { flex-wrap: wrap; row-gap: 8px; } .p-tools #ptA svg { display: none; } }
+
+/* Footer: just a short sign-off (the big card is gone) */
+.foot .foot-bottom { flex-direction: column; gap: 6px; margin-top: 26px; padding: 22px 0 6px; border-top: 1px solid var(--border, rgba(255,255,255,.08)); }
+.foot .foot-name { font-weight: 900; letter-spacing: .32em; font-size: 15px; color: var(--text, inherit); }
+.foot .foot-line { display: flex; align-items: center; justify-content: center; gap: 10px; }
+.foot .foot-tag { margin: 0; font-size: 13.5px; color: var(--muted); }
+.foot .foot-copy { margin: 4px 0 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 10px; font-size: 12px; color: var(--muted); opacity: .85; }
+.foot .foot-copy .foot-dot { display: inline-block !important; width: 3px; height: 3px; border-radius: 50%; background: currentColor; }
+.foot .foot-love { display: inline-flex; align-items: center; gap: 4px; }
+.foot .foot-love svg { width: 13px; height: 13px; fill: #e50914; stroke: none; }

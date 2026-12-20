@@ -38,6 +38,7 @@ const icon = {
   bolt: '<svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>',
   list: '<svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg>',
   gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
+  audio: '<svg viewBox="0 0 24 24"><path d="M4 14v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="13" width="4" height="7" rx="1.5"/><rect x="17" y="13" width="4" height="7" rx="1.5"/></svg>',
   hd: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9v6M11 9v6M7 12h4M14 9h2a3 3 0 0 1 0 6h-2z"/></svg>',
   speed: '<svg viewBox="0 0 24 24"><path d="M12 20a8 8 0 1 1 8-8M12 12l4-4"/><circle cx="12" cy="12" r="1.5"/></svg>',
   cc: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10.5 10.2a2.5 2.5 0 1 0 0 3.6M17 10.2a2.5 2.5 0 1 0 0 3.6"/></svg>',
@@ -1031,6 +1032,7 @@ async function titlePage(src, path) {
       (isSeries && prevNext(se, ep, -1) ? '<button class="chip" type="button" id="epPrev">‹ Previous</button>' : "") +
       (isSeries && prevNext(se, ep, 1) ? '<button class="chip" type="button" id="epNext">Next episode ›</button>' : "") +
       '<span class="p-sp"></span>' +
+      '<button class="chip p-t" type="button" data-pg="dub" id="ptA" hidden>' + icon.audio + '<b id="ptAv">Audio</b></button>' +
       '<button class="chip p-t" type="button" data-pg="quality" id="ptQ" hidden>' + icon.hd + '<b id="ptQv">Quality</b></button>' +
       '<button class="chip p-t" type="button" data-pg="subs" id="ptS" hidden>' + icon.cc + '<b>Subtitles</b></button>' +
       '<button class="chip p-t" type="button" data-pg="speed" id="ptR">' + icon.speed + '<b id="ptRv">1×</b></button>' +
@@ -1049,6 +1051,8 @@ async function titlePage(src, path) {
       const q = document.getElementById("ptQ"), qv = document.getElementById("ptQv"), s = document.getElementById("ptS"), rv = document.getElementById("ptRv");
       if (q) { q.hidden = !d.hasQ; if (qv) qv.textContent = d.q || "Quality"; }
       if (s) s.hidden = !(d.subs > 0);
+      const a = document.getElementById("ptA"), av = document.getElementById("ptAv");
+      if (a) { a.hidden = !(d.dubs > 0); if (av) av.textContent = d.lang || "Audio"; }
       if (rv) rv.textContent = (d.rate || 1) === 1 ? "1×" : d.rate + "×";
     };
     window.addEventListener("message", window._cdpMsg);
