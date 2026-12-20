@@ -96,7 +96,7 @@ function card(it, extra = "") {
   if (!it) return "";
   const pin = (webOpt("pinBadge") ? pinOf(it) : null) || (it._pin ? {} : null);
   const cap = webOpt("caption") ? ((pinOf(it) || {}).caption || it.caption || autoCap(it)) : "";
-  const q = webOpt("quality") ? qualityTag(it.title) : "";
+  const q = webOpt("quality") ? it._badge || qualityTag(it.title) : "";
   const realRating = it.src !== "rt" && it.rating && Number(it.rating) > 0;
   const rate = webOpt("rating") && realRating ? '<span class="b-rate">' + icon.star + esc(Number(it.rating).toFixed(1)) + "</span>" : "";
   const lang = !webOpt("badges") ? "" : it.dub ? '<span class="b-lang dub">' + esc(it.lang ? langBn(it.lang) + " Dub" : "Dubbed") + "</span>"
@@ -747,7 +747,7 @@ async function titlePage(src, path) {
   if (token !== route.token) return;
   if (it) it = siteShow(it);
   if (!it) { view.innerHTML = '<div class="empty"><b>This title was not found</b>It may have been removed. <a style="color:var(--accent)" href="#/search?q=">Search</a></div>'; return; }
-  countView(it); // opening a title page is one view (once per visitor every 6 hours)
+  countView(it, "page"); // opening a title page is one view (once per visitor every 6 hours)
   const poster = it.poster || (d && d.poster) || "";
   // The site's own text is often only "Download … in HEVC 1080p…": that is not a story.
   const siteText = (d && d.synopsis) || "";

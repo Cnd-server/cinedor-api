@@ -108,6 +108,9 @@ function withEntry(it, x) {
   if (e.kind) o.kind = e.kind;
   if (e.caption) o.caption = e.caption;
   if (e.story) o._story = e.story;
+  if (e.rating) o.rating = e.rating;
+  if (e.badge) o._badge = e.badge;
+  if (e.lang) { o.lang = e.lang.replace(/\s*dub(bed)?$/i, ""); if (/dub/i.test(e.lang)) o.dub = true; }
   if (x.pin) o._pin = x.pin;
   if (x.tr) o._tr = 1;
   o._q = x.q || null;
@@ -292,14 +295,15 @@ export function webStats() {
   return statsP;
 }
 /** One view when someone starts a video here. */
-export function countView(it) {
+export function countView(it, kind = "play") {
   const base = statsBase();
   const k = viewKey(it);
   if (!k) return;
-  const day = "cd_v:" + k;
+  // Opening the page and watching the video each count (once per visitor every 6 hours).
+  const day = (kind === "page" ? "cd_vp:" : "cd_v:") + k;
   try { if (Date.now() - Number(localStorage.getItem(day) || 0) < 6 * 3600000) return; localStorage.setItem(day, String(Date.now())); } catch (e) {}
-  postView(k);
-  if (base) fetch(base + "/web/view", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ k, name: it.name || "" }), keepalive: true }).catch(() => {});
+  postView(k, kind);
+  if (base && kind === "play") fetch(base + "/web/view", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ k, name: it.name || "" }), keepalive: true }).catch(() => {});
 }
 /** Tells the worker which titles are on the first page of new uploads, so each gets an "added" date. */
 export function reportSeen(items) {
