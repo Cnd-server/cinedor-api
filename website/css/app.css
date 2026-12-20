@@ -1296,3 +1296,15 @@ body.sub main { padding-top: 10px !important; }
 .foot-social a { display: inline-flex; align-items: center; gap: 8px; padding: 9px 14px; border-radius: 12px; color: #fff; text-decoration: none; font-weight: 600; font-size: 14px; background: var(--c, #555); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18); }
 .foot-social a svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 [hidden] { display: none !important; }
+
+/* Website Admin: Trending badge and its own popup */
+.card .pic span.b-trend { display: inline-flex; align-items: center; gap: 3px; padding: 3px 7px; border-radius: 7px; font-size: 10.5px; font-weight: 800; letter-spacing: 0.04em; color: #fff; background: linear-gradient(135deg, #ff7a00, #e50914); box-shadow: 0 4px 12px rgba(229, 9, 20, 0.35); white-space: nowrap; }
+.my-pop { position: fixed; inset: 0; z-index: 80; display: flex; align-items: center; justify-content: center; padding: 18px; background: rgba(0, 0, 0, 0.6); opacity: 0; transition: opacity 0.2s; }
+.my-pop.on { opacity: 1; }
+.my-pop .mp-card { position: relative; width: 100%; max-width: 380px; border-radius: 20px; overflow: hidden; background: var(--bg1, #fff); color: var(--text, #111); box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45); text-align: center; }
+.my-pop img { display: block; width: 100%; max-height: 300px; object-fit: cover; }
+.my-pop .mp-body { padding: 18px 18px 20px; }
+.my-pop h2 { margin: 0 0 6px; font-size: 19px; }
+.my-pop p { margin: 0 0 14px; color: var(--text2, #555); font-size: 14.5px; line-height: 1.5; white-space: pre-line; }
+.my-pop .mp-x { position: absolute; top: 10px; right: 10px; width: 34px; height: 34px; border-radius: 50%; border: 0; background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 20px; cursor: pointer; }
+.my-pop .btn { width: 100%; justify-content: center; }

@@ -6,7 +6,7 @@ const DEFAULT_S2 = "https://cinedor-server2.khanbhai19u.workers.dev";
 const DEFAULT_S4 = "https://serverofficial3.cinedor.workers.dev";
 // A test page may point the site at other workers before it loads.
 const OVERRIDE = (typeof window !== "undefined" && window.CINEDOR_OVERRIDES) || {};
-import { apiList, apiSearch, API } from "./cinedor.js";
+import { apiList, apiSearch, API, postSeen } from "./cinedor.js";
 
 export const enc = encodeURIComponent;
 
@@ -54,10 +54,13 @@ export async function loadConfig() {
   const saved = store.get("cd_cfg", null);
   const savedSite = store.get("cd_site", null);
   if (savedSite) site.c = savedSite;
+  const savedTitles = store.get("cd_titles", null);
+  if (savedTitles) setTitles(savedTitles);
   if (saved || savedSite) apply(saved || {});
   // The app's config and the Website Admin settings, both at once.
-  const [j, sc] = await Promise.all([getJson(CONFIG_URL, 10000), getJson(API + "/site/config", 8000)]);
+  const [j, sc, st] = await Promise.all([getJson(CONFIG_URL, 10000), getJson(API + "/site/config", 8000), getJson(API + "/site/titles", 10000)]);
   if (sc && typeof sc === "object" && sc.v) { site.c = sc; store.set("cd_site", sc); }
+  if (st && st.ok && Array.isArray(st.items)) { setTitles(st); store.set("cd_titles", st); }
   let raw = saved || {};
   try {
     raw = JSON.parse(j.fields.json.stringValue);
@@ -74,6 +77,100 @@ export const site = { c: {} };
 export function srvOn(src) { const s = site.c.servers || {}; return s[src] !== false; }
 export function rowOn(id) { const r = (site.c.sections && site.c.sections.rows) || {}; return r[id] !== false; }
 export function partOn(name) { const s = site.c.sections || {}; return s[name] !== false; }
+// ---------- Website Admin: posters ----------
+// Each title the Admin touched: added (live), hidden, deleted, edited, pinned or Trending.
+// A title is found by its server and address, or by its name (the same film on another server).
+const T = { byK: new Map(), byN: new Map(), live: [] };
+function setTitles(st) {
+  T.byK = new Map(); T.byN = new Map();
+  const rank = { deleted: 4, hidden: 3, live: 2, pending: 1 };
+  for (const x of st.items || []) {
+    if (!x || !x.k) continue;
+    T.byK.set(x.k, x);
+    const o = x.nk && T.byN.get(x.nk);
+    // By name, the strongest choice wins (deleted > hidden > live).
+    if (x.nk && (!o || (rank[x.s] || 0) > (rank[o.s] || 0))) T.byN.set(x.nk, x);
+  }
+  T.live = (st.items || []).filter((x) => x.s === "live" && x.it);
+}
+export const siteMode = () => (site.c.mode === "home" || site.c.mode === "site" ? site.c.mode : "all");
+export function siteEntry(it) {
+  if (!it) return null;
+  return T.byK.get(it.src + ":" + (it.path || it.id)) || T.byN.get(viewKey(it)) || null;
+}
+function withEntry(it, x) {
+  if (!x) return it;
+  const e = x.e || {};
+  const o = { ...it };
+  if (e.name) o.name = e.name;
+  if (e.poster) o.poster = e.poster;
+  if (e.year) o.year = e.year;
+  if (e.kind) o.kind = e.kind;
+  if (e.caption) o.caption = e.caption;
+  if (e.story) o._story = e.story;
+  if (x.pin) o._pin = x.pin;
+  if (x.tr) o._tr = 1;
+  o._q = x.q || null;
+  return o;
+}
+/** The title as the website shows it (with the Admin's edits), or null when it must not show. */
+export function siteShow(it, scope) {
+  const x = siteEntry(it);
+  if (x && (x.s === "hidden" || x.s === "deleted")) return null;
+  const m = siteMode();
+  if ((m === "site" || (m === "home" && scope === "home")) && (!x || x.s !== "live")) return null;
+  return withEntry(it, x);
+}
+const fromEntry = (x) => withEntry(x.it, x);
+/** Added titles, newest first; pinned; Trending. */
+export function siteLive() { return T.live.slice().sort((a, b) => (b.at || 0) - (a.at || 0)).map(fromEntry); }
+export function sitePinned() { return [...T.byK.values()].filter((x) => x.pin && x.it && x.s !== "hidden" && x.s !== "deleted").sort((a, b) => b.pin - a.pin).map(fromEntry); }
+export function siteTrending() { return [...T.byK.values()].filter((x) => x.tr && x.it && x.s !== "hidden" && x.s !== "deleted").sort((a, b) => (b.pin || 0) - (a.pin || 0) || (b.at || 0) - (a.at || 0)).map(fromEntry); }
+/** Download files after the Admin's rules (all titles) and this title's own choice, plus the Admin's own links. */
+export function siteFiles(it, files, se, ep) {
+  const rule = (site.c.quality && site.c.quality.dl) || {};
+  const x = siteEntry(it), q = (x && x.q) || {};
+  const offQ = (rule.offQ || []).map((v) => String(v).toLowerCase());
+  const pass = (f) => {
+    if ((rule.offSrc || []).includes(f.src)) return false;
+    if (offQ.includes(String(f.rawQuality || f.quality || "").trim().toLowerCase())) return false;
+    if (Array.isArray(q.dl)) {
+      const s = f.src + "|" + String(f.rawQuality || f.quality || "").trim();
+      if (!q.dl.includes(s) && !q.dl.includes(s + "|" + String(f.size || "").trim())) return false;
+    }
+    return true;
+  };
+  const mine = (q.add || []).filter((a) => a.t === "dl" && (!(se > 0 && ep > 0) ? !a.ep : !a.ep || (a.ep === ep && (a.se || 1) === se)))
+    .map((a) => ({ quality: a.quality || "HD", rawQuality: a.quality || "", size: a.size || "", src: "my", url: a.url, format: /\.mkv(\?|$)/i.test(a.url) ? "MKV" : "", mkv: /\.mkv(\?|$)/i.test(a.url), own: true }));
+  return mine.concat((files || []).filter(pass));
+}
+/** Titles the website showed go to Website Admin once, to wait there (new ones only). */
+const told = new Set();
+let tellList = [], tellT = 0;
+export function tellNew(items) {
+  if (site.c.collect === false) return;
+  for (const it of items || []) {
+    if (!it || !it.src || !(it.path || it.id) || !/^(s[1-7]|rt)$/.test(it.src)) continue;
+    const k = it.src + ":" + (it.path || it.id);
+    if (told.has(k) || T.byK.has(k)) continue;
+    told.add(k);
+    tellList.push({ nk: viewKey(it), src: it.src, id: it.id, path: it.path || it.id, title: it.title, name: it.name, year: it.year, poster: it.poster, kind: it.kind, lang: it.lang, dub: !!it.dub, adult: !!it.adult });
+  }
+  if (!tellList.length || tellT) return;
+  tellT = setTimeout(() => {
+    tellT = 0;
+    let sent = {};
+    try { sent = JSON.parse(sessionStorage.getItem("cd_told") || "{}"); } catch (e) {}
+    const list = tellList.filter((x) => !sent[x.src + ":" + x.path]).slice(0, 40);
+    tellList = tellList.slice(40);
+    if (!list.length) return;
+    for (const x of list) sent[x.src + ":" + x.path] = 1;
+    try { sessionStorage.setItem("cd_told", JSON.stringify(sent)); } catch (e) {}
+    postSeen(list);
+    if (tellList.length) tellNew([]);
+  }, 4000);
+}
+
 function applySite() {
   const c = site.c || {};
   if (!c.saved) return;

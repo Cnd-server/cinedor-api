@@ -102,3 +102,9 @@ export async function episodeFiles(it, se, ep) {
   const r = await call("/u/episode?src=" + enc(it.src) + "&id=" + enc(it.path || it.id) + "&name=" + enc(it.title || it.name || "") + "&se=" + se + "&ep=" + ep, {}, 30000);
   return ((r && r.ok && r.episode && r.episode.downloads) || []).map(fileOf);
 }
+
+// New titles this website showed: they wait in Website Admin → Posters until the owner adds them.
+export function postSeen(items) {
+  if (!KEY || !items.length) return;
+  call("/site/seen", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }) }, 15000).catch(() => {});
+}

@@ -113,6 +113,36 @@ function onTap(e) {
   e.stopImmediatePropagation();
 }
 
+// ---------- the owner's own popup (Website Admin → Popup) ----------
+// Shown once, after the wait set there; again only after the hours set there (or when it changes).
+let popT = 0;
+export function sitePopup(isHome) {
+  clearTimeout(popT);
+  const c = (site.c.popups && site.c.popups.custom) || {};
+  if (!site.c.saved || !c.on || (!c.title && !c.text && !c.image) || (c.where !== "all" && !isHome)) return;
+  const k = "cd_pop:" + (c.id || "x");
+  const last = store.get(k, 0);
+  if (last && (!c.everyHours || Date.now() - last < c.everyHours * 3600000)) return;
+  popT = setTimeout(() => {
+    if (document.getElementById("myPop") || document.getElementById("appPop")) return;
+    store.set(k, Date.now());
+    const el = document.createElement("div");
+    el.id = "myPop";
+    el.className = "my-pop";
+    el.innerHTML = '<div class="mp-card" role="dialog" aria-modal="true">' + '<button class="mp-x" type="button" aria-label="Close">×</button>' +
+      (okUrl(c.image) ? '<img src="' + esc(c.image) + '" alt="" referrerpolicy="no-referrer" onerror="this.remove()">' : "") +
+      '<div class="mp-body">' + (c.title ? "<h2>" + esc(c.title) + "</h2>" : "") + (c.text ? "<p>" + esc(c.text) + "</p>" : "") +
+      (okUrl(c.link) ? '<a class="btn red" href="' + esc(c.link) + '" target="_blank" rel="noopener">' + esc(c.button || "Open") + "</a>" : "") + "</div></div>";
+    document.body.appendChild(el);
+    requestAnimationFrame(() => el.classList.add("on"));
+    const close = () => { el.classList.remove("on"); setTimeout(() => el.remove(), 220); };
+    el.querySelector(".mp-x").onclick = close;
+    el.addEventListener("click", (e) => { if (e.target === el) close(); });
+    const a = el.querySelector("a.btn");
+    if (a) a.addEventListener("click", () => setTimeout(close, 100));
+  }, (Number(c.delaySec) || 0) * 1000);
+}
+
 let started = false;
 export function startSite() {
   applyName();

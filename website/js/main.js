@@ -3,11 +3,11 @@
 import {
   cfg, loadConfig, sectionOn, store, enc, merge, s2Home, s2List, s2Search, s2Detail, s2Qualities, mkvOnly, dubsOnS2, vixFor, vixUrl,
   s4List, s4Detail, findOnS2, findOnS3, isAdultTitle, searchAll, s1Home, s1Detail, s3List, s3Detail, channels, cleanName, yearOf, langOf, isDub, storyEdit,
-  site, srvOn, rowOn, partOn, s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, infoFor, ratingFor, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
+  site, srvOn, rowOn, partOn, siteMode, siteShow, siteLive, sitePinned, siteTrending, siteFiles, tellNew, s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, infoFor, ratingFor, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
 } from "./api.js";
 import { play, qNum, closePlayer, preparePlayer, showFail, setDubs } from "./player.js";
 import { resolveTitle, playerUrl, downloadPage, downloadFile, episodeFiles } from "./cinedor.js";
-import { startSite } from "./site.js";
+import { startSite, sitePopup } from "./site.js";
 
 const view = document.getElementById("view");
 // The app files: Website Admin → Site & app can point them elsewhere.
@@ -79,7 +79,12 @@ const posterImg = (src, w, cls = "") => {
 // views and "added" time under it (filled in by fillStats). The Admin app can turn each part off.
 function card(it, extra = "") {
   if (it && it.src && !srvOn(it.src)) return "";
-  const pin = webOpt("pinBadge") ? pinOf(it) : null;
+  // Every title shown goes to Website Admin → Posters once (new ones wait there).
+  tellNew([it]);
+  // Website Admin: hidden or deleted titles do not show; edits, Pin and Trending do.
+  it = siteShow(it);
+  if (!it) return "";
+  const pin = (webOpt("pinBadge") ? pinOf(it) : null) || (it._pin ? {} : null);
   const cap = webOpt("caption") ? ((pinOf(it) || {}).caption || it.caption || "") : "";
   const q = webOpt("quality") ? qualityTag(it.title) : "";
   const realRating = it.src !== "rt" && it.rating && Number(it.rating) > 0;
@@ -94,7 +99,7 @@ function card(it, extra = "") {
     (!rate && webOpt("rating") ? ' data-rn="' + esc(it.name) + '" data-ry="' + esc(it.year || "") + '" data-rk="' + esc(it.kind || "") + '"' : "") + ">" +
     '<div class="pic"><div class="ph">' + esc(it.name) + "</div>" + pic +
     // Top-left corner: pin, then the rating under it. Top-right: quality.
-    '<div class="b-top"><div class="b-left">' + (pin ? '<span class="b-pin">' + icon.pin + "PINNED</span>" : "") + rate + "</div>" + (q ? '<span class="b-q">' + esc(q) + "</span>" : "") + "</div>" +
+    '<div class="b-top"><div class="b-left">' + (pin ? '<span class="b-pin">' + icon.pin + "PINNED</span>" : "") + (it._tr ? '<span class="b-trend">🔥 TRENDING</span>' : "") + rate + "</div>" + (q ? '<span class="b-q">' + esc(q) + "</span>" : "") + "</div>" +
     '<div class="b-bottom">' + (cap ? '<span class="b-cap">' + esc(cap) + "</span>" : "") + '<div class="b-row">' + (lang || "<i></i>") + kind + "</div></div>" +
     (it.adult ? '<span class="b-18">18+</span>' : "") + extra + "</div>" +
     '<p class="stat" hidden></p>' +
@@ -212,8 +217,9 @@ async function home() {
   const s2h = s2Home();
   const s4h = s4List("/home", 1).then((r) => r.items);
   const s7h = s7List("new", 1).then((r) => r.items.filter((x) => !x.adult)).catch(() => []);
-  const fresh = Promise.all([s2h, s4h, s7h]).then(([a, b, c]) => { const l = merge(a, b, c); reportSeen(l); return l; });
-  const pinP = pinned.length ? pinnedItems(pinned) : Promise.resolve([]);
+  const fresh = Promise.all([s2h, s4h, s7h]).then(([a, b, c]) => { const l = merge(a, b, c); reportSeen(l); tellNew(l); return l; });
+  // Pinned in Website Admin first, then the app's pinned titles.
+  const pinP = (pinned.length ? pinnedItems(pinned) : Promise.resolve([])).then((l) => merge(sitePinned(), l)).catch(() => sitePinned());
   // Latest Updates fills in as each server answers (the fastest first), pinned titles on top.
   const got = { s2: null, s4: null, s7: null, pin: null };
   const newNow = () => merge(got.pin || [], got.s2 || [], got.s4 || [], got.s7 || []).slice(0, 12);
@@ -229,6 +235,17 @@ async function home() {
     if (!rowOn(k)) continue;
     plan.push({ id: k, title: CATS[k].title, items: catPageN(k, 1).then((r) => r.items.slice(0, 24)), more: k === "series" || k === "anime" ? "#/" + k : "#/c/" + k });
   }
+  const trending = siteTrending();
+  if (siteMode() !== "all") {
+    // Website Admin: Home shows only the titles added there. The lists above still load, so new
+    // titles keep coming in to Website Admin → Posters.
+    mbRows.then((rs) => rs.forEach((r) => tellNew(r.items || []))).catch(() => {});
+    const pins = sitePinned(), live = siteLive();
+    plan.length = 0;
+    if (pins.length) plan.push({ id: "pins", title: "Pinned", items: Promise.resolve(pins) });
+    if (trending.length) plan.push({ id: "trend", title: "Trending Now", items: Promise.resolve(trending) });
+    plan.push({ id: "new", title: "Latest Updates", grid: true, items: Promise.resolve(live.slice(0, 24)), more: live.length > 24 ? "#/added" : "" });
+  } else if (trending.length) plan.splice(plan.findIndex((r) => r.id === "new") + 1, 0, { id: "trend", title: "Trending Now", items: Promise.resolve(trending) });
   rows.innerHTML = plan.map((r) =>
     '<section class="row" id="row-' + r.id + '"><div class="row-head"><h3>' + esc(r.title) + "</h3>" + (r.id === "new" ? '<span class="count" id="newCount" hidden></span>' : "") +
     (r.more ? '<a href="' + r.more + '">VIEW ALL' + icon.right + "</a>" : "") +
@@ -237,7 +254,7 @@ async function home() {
   const saved = store.get("cd_home", {});
   const keep = {};
   const fill = (r, items, final) => {
-    items = (items || []).filter((x) => !x.adult);
+    items = (items || []).filter((x) => !x.adult).map((x) => siteShow(x)).filter(Boolean);
     const sec = document.getElementById("row-" + r.id);
     if (!sec) return;
     if (!items.length) { if (final && !sec.dataset.filled) sec.remove(); return; }
@@ -266,7 +283,8 @@ async function home() {
   // (No sliding poster banner on top: the user asked for none.)
   clearInterval(heroTimer);
   if (notice && notice.enabled && notice.message && store.get("cd_seen_notice", "") !== notice.id) showNotice(notice);
-  setTimeout(() => { if (document.getElementById("rows")) appPopup(); }, 5000);
+  const pa = (site.c.popups && site.c.popups.app) || {};
+  if (!site.c.saved || pa.on !== false) setTimeout(() => { if (document.getElementById("rows")) appPopup(); }, (site.c.saved ? pa.delaySec || 0 : 5) * 1000);
 }
 
 async function pinnedItems(pins) {
@@ -292,7 +310,9 @@ function showNotice(n) {
 // Shown on Home a few seconds after the page opens, at most once in two days. Two phone frames
 // on top show real posters from the site.
 function appPopup() {
-  if (document.getElementById("appPop") || Date.now() - store.get("cd_apppop", 0) < 2 * 864e5) return;
+  const pa = (site.c.saved && site.c.popups && site.c.popups.app) || {};
+  const days = pa.everyDays == null ? 2 : pa.everyDays;
+  if (document.getElementById("appPop") || Date.now() - store.get("cd_apppop", 0) < days * 864e5) return;
   const released = Date.now() >= releaseAt();
   s2Home().then((list) => {
     const ps = list.filter((x) => x.poster && !x.adult).slice(0, 7);
@@ -318,8 +338,8 @@ function appPopup() {
         '<span class="ap-live"><i></i>Live TV inside</span>' +
       "</div>" +
       '<div class="ap-body"><p class="ap-kicker">THE CINEDOR APP</p>' +
-      "<h2>Everything you watch here, <em>better</em> in the app.</h2>" +
-      "<p class=\"ap-sub\">Faster and smoother on your phone, and free.</p>" +
+      (pa.title ? "<h2>" + esc(pa.title) + "</h2>" : "<h2>Everything you watch here, <em>better</em> in the app.</h2>") +
+      "<p class=\"ap-sub\">" + esc(pa.text || "Faster and smoother on your phone, and free.") + "</p>" +
       '<ul class="ap-list">' + feats.map((f) => '<li><span class="ic">' + f[0] + "</span>" + esc(f[1]) + "</li>").join("") + "</ul>" +
       '<div class="ap-actions">' + (released
         ? '<a class="btn red ap-go" href="' + phoneApk() + '">' + icon.down + " Get the free app</a>"
@@ -609,6 +629,19 @@ function listPage() {
       : '<div class="empty"><b>Your list is empty</b>Tap "My List" on any title to add it here.</div>') + "</section>";
 }
 
+// ---------- every title added in Website Admin ----------
+function addedPage(pageNo) {
+  setNav("home");
+  const all = siteLive().filter((x) => !x.adult);
+  const per = 36, pages = Math.max(1, Math.ceil(all.length / per));
+  const n = Math.min(pages, Math.max(1, Math.floor(Number(pageNo) || 1)));
+  view.innerHTML = '<div class="page-head"><h1>Latest Updates</h1><p>' + all.length + " titles</p></div>" +
+    '<div class="grid">' + all.slice((n - 1) * per, n * per).map((it) => card(it)).join("") + "</div>" +
+    (pages > 1 ? '<div class="actions" style="justify-content:center;margin:22px 0">' +
+      (n > 1 ? '<a class="btn glass" href="#/added?p=' + (n - 1) + '">‹ Previous</a>' : "") + '<span class="tag">' + n + " / " + pages + "</span>" +
+      (n < pages ? '<a class="btn glass" href="#/added?p=' + (n + 1) + '">Next ›</a>' : "") + "</div>" : "");
+}
+
 // ---------- title page ----------
 function appLink(it) {
   const id = it.src === "s4" ? "s3:" + it.path : it.src === "s3" ? "s4:" + it.id : it.src === "s1" ? it.id : it.path;
@@ -672,13 +705,14 @@ async function titlePage(src, path) {
   // 18+ titles open only after the visitor says they are 18 or older.
   if (it && (it.adult || (await isAdultTitle(it))) && !ageOk()) { if (token === route.token) ageGate(() => titlePage(src, path)); return; }
   if (token !== route.token) return;
+  if (it) it = siteShow(it);
   if (!it) { view.innerHTML = '<div class="empty"><b>This title was not found</b>It may have been removed. <a style="color:var(--accent)" href="#/search?q=">Search</a></div>'; return; }
   const poster = it.poster || (d && d.poster) || "";
   // The site's own text is often only "Download … in HEVC 1080p…": that is not a story.
   const siteText = (d && d.synopsis) || "";
-  const story = storyEdit(it.title) || it.story || (/^download\b/i.test(siteText) ? "" : siteText);
+  const story = it._story || storyEdit(it.title) || it.story || (/^download\b/i.test(siteText) ? "" : siteText);
   const pd = WEB_PLAY && api && api.plays ? api : null;
-  const hasDl = WEB_PLAY && api && api.downloads;
+  const hasDl = WEB_PLAY && ((api && api.downloads) || ((it._q && it._q.add) || []).some((a) => a.t === "dl"));
   // Seasons and episodes, as the API lists them.
   const eps = (api && api.episodes) || [];
   const isSeries = eps.length > 1 || (it.kind !== "movie" && eps.length > 0);
@@ -796,11 +830,13 @@ async function titlePage(src, path) {
           return;
         }
       }
+      // Website Admin: the qualities chosen there, and its own links first.
+      list = siteFiles(it, list, se, ep);
       // Cinedor 1 (MovieBox) files go after the others of the same quality:
       // their host often sends the video to play in the browser instead of saving it.
       const s1 = (f) => (f.src === "s1" ? 1 : 0);
       // Every quality, best first. "Auto" is a stream for the player, not a file.
-      const fl = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()) && (!f.src || srvOn(f.src)))
+      const fl = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()) && (!f.src || f.own || srvOn(f.src)))
         .sort((a, b) => qNum(b.quality) - qNum(a.quality) || s1(a) - s1(b) || (b.size ? 1 : 0) - (a.size ? 1 : 0));
       const head = ep ? '<p class="note" style="margin:0 0 10px">Episode ' + String(ep).padStart(2, "0") + (se > 1 ? " · Season " + se : "") + "</p>" : "";
       box.innerHTML = fl.length
@@ -810,6 +846,7 @@ async function titlePage(src, path) {
       box.querySelectorAll("[data-f]").forEach((b) => {
         // Same tab, no new window: the file comes back as a download, so this page stays where it is.
         const f0 = fl[Number(b.dataset.f)];
+        if (f0 && f0.own) { b.onclick = () => { toast("Starting download…"); location.href = f0.url; }; return; }
         if (f0 && f0.src === "s1") { b.onclick = () => { toast("Starting download…"); openWith(b, () => downloadFile(it, f0, se, ep)); }; return; }
         b.onclick = async () => {
           if (b.disabled) return;
@@ -1204,6 +1241,7 @@ function router() {
   const m = cfg.raw.maintenance;
   if (m && m.enabled) { maintenance(m); return; }
   scrollTo(0, 0);
+  sitePopup(!parts.length);
   if (!parts.length) home();
   else if (["movies", "series", "anime", "bangla"].includes(parts[0])) browse(parts[0], undefined, q.get("p"));
   else if (parts[0] === "c") browse(parts[1], "", q.get("p"));
@@ -1211,6 +1249,7 @@ function router() {
   else if (parts[0] === "t" && parts.length >= 3) titlePage(parts[1], decodeURIComponent(parts.slice(2).join("/")));
   else if (parts[0] === "tv") { if (partOn("liveTv")) tvPage(q.get("g") || ""); else notFound(); }
   else if (parts[0] === "list") listPage();
+  else if (parts[0] === "added") addedPage(q.get("p"));
   else if (parts[0] === "app") appPage();
   else if (parts[0] === "about") aboutPage();
   else if (parts[0] === "howto") appPage();

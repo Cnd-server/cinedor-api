@@ -3,7 +3,7 @@
 // show (HEVC on most desktop browsers plays sound with no picture) are tried last.
 // Settings sheet: Quality, Audio (tracks, dialogue boost, sound booster), Subs (tracks, own file,
 // sync delay, style) and More (speed, screen fit, lock screen, picture in picture).
-import { relay, cfg, store } from "./api.js";
+import { relay, cfg, store, site } from "./api.js";
 
 const $ = (id) => document.getElementById(id);
 const box = $("player");
@@ -632,6 +632,17 @@ function load(i, at, tries, direct, chosen) {
 let promoTimer = 0;
 function promo() {
   if (!pPromo || !now || now.live || now.promoed) return;
+  // Website Admin → Popup → the player's App promo: off, or its own words and link.
+  const pm = (site.c.saved && site.c.popups && site.c.popups.promo) || null;
+  if (pm && pm.on === false) return;
+  if (pm) {
+    const b = pPromo.querySelector(".p-promo-tx b"), sp = pPromo.querySelector(".p-promo-tx span"), go = pPromo.querySelector("#pPromoGo");
+    if (b && pm.text) b.textContent = pm.text;
+    if (sp && pm.sub) sp.textContent = pm.sub;
+    if (go && pm.button) go.textContent = pm.button;
+    const link = pm.link || (site.c.apps && site.c.apps.phone);
+    if (go && link) go.href = link;
+  }
   now.promoed = true;
   pPromo.hidden = false;
   requestAnimationFrame(() => pPromo.classList.add("on"));
