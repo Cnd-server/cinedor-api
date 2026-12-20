@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.5.6";
+const VERSION = "3.5.7";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -1983,11 +1983,22 @@ function twinNames(item, nameHint, src, id) {
   for (const n of [noSeason(item.name), slug && noSeason(slug), cleanName(nameHint || "") && noSeason(cleanName(nameHint))]) {
     if (n && queries.length < 2 && !queries.some((q) => tight(q) === tight(n))) queries.push(n);
   }
+  // The short head of a long name: "OM Chapter 1: Udhiram - The Blood Wood" and "O.M: Operation Mole" are
+  // both "OM". It only counts with the same year and type, and is searched as a third try.
+  const headOf = (n) => tight(String(noSeason(n) || "").split(/\s*(?::|\s[-–|]\s)\s*/)[0].replace(/\b(chapter|part|vol(ume)?)\s*\d+\b/gi, " "));
+  const heads = new Set(names.map(headOf).filter((k) => k.length >= 2 && k.length <= 5));
+  const headQ = String(noSeason(item.name || "")).split(/\s*(?::|\s[-–|]\s)\s*/)[0].replace(/\b(chapter|part|vol(ume)?)\s*\d+\b/gi, " ").replace(/\s+/g, " ").trim();
+  // Short heads are searched with dots ("O.M"): the sites write the name that way, and "OM" finds other films.
+  const headDot = /^[a-z]{2,4}$/i.test(headQ) ? headQ.toUpperCase().split("").join(".") : headQ;
+  if (heads.has(tight(headQ)) && item.year && !queries.some((q) => tight(q) === tight(headQ))) queries.push(headDot);
   const same = (h) => {
     const k = tight(noSeason((h && (h.name || h.title)) || ""));
     if (!k) return false;
     if (full.has(k)) return true;
-    return part.has(k) && !!item.year && !!h.year && String(h.year) === String(item.year);
+    const sameYear = !!item.year && !!h.year && String(h.year) === String(item.year);
+    if (part.has(k) && sameYear) return true;
+    const kindOk = !h.kind || !item.kind || (h.kind === "movie") === (item.kind === "movie");
+    return sameYear && kindOk && heads.has(headOf(h.name || h.title || ""));
   };
   return { queries, same };
 }
