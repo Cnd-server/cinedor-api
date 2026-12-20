@@ -1308,3 +1308,4 @@ body.sub main { padding-top: 10px !important; }
 .my-pop p { margin: 0 0 14px; color: var(--text2, #555); font-size: 14.5px; line-height: 1.5; white-space: pre-line; }
 .my-pop .mp-x { position: absolute; top: 10px; right: 10px; width: 34px; height: 34px; border-radius: 50%; border: 0; background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 20px; cursor: pointer; }
 .my-pop .btn { width: 100%; justify-content: center; }
+.card .pic span.b-trend svg { width: 11px; height: 11px; fill: #fff; stroke: none; }
