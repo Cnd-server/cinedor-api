@@ -99,7 +99,7 @@ function card(it, extra = "") {
     (!rate && webOpt("rating") ? ' data-rn="' + esc(it.name) + '" data-ry="' + esc(it.year || "") + '" data-rk="' + esc(it.kind || "") + '"' : "") + ">" +
     '<div class="pic"><div class="ph">' + esc(it.name) + "</div>" + pic +
     // Top-left corner: pin, then the rating under it. Top-right: quality.
-    '<div class="b-top"><div class="b-left">' + (pin ? '<span class="b-pin">' + icon.pin + "PINNED</span>" : "") + (it._tr ? '<span class="b-trend"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22c4 0 7-3 7-7 0-4-3-6.5-4-10-2 1.5-3.5 3.5-3.5 6-1-.8-1.8-2-2-3.5C6.5 9.5 5 12 5 15c0 4 3 7 7 7z"/></svg>TRENDING</span>' : "") + rate + "</div>" + (q ? '<span class="b-q">' + esc(q) + "</span>" : "") + "</div>" +
+    '<div class="b-top"><div class="b-left">' + (pin ? '<span class="b-pin">' + icon.pin + "PINNED</span>" : "") + (it.src === "s3" ? '<span class="b-dlonly">' + icon.down + "DOWNLOAD ONLY</span>" : "") + (it._tr ? '<span class="b-trend"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22c4 0 7-3 7-7 0-4-3-6.5-4-10-2 1.5-3.5 3.5-3.5 6-1-.8-1.8-2-2-3.5C6.5 9.5 5 12 5 15c0 4 3 7 7 7z"/></svg>TRENDING</span>' : "") + rate + "</div>" + (q ? '<span class="b-q">' + esc(q) + "</span>" : "") + "</div>" +
     '<div class="b-bottom">' + (cap ? '<span class="b-cap">' + esc(cap) + "</span>" : "") + '<div class="b-row">' + (lang || "<i></i>") + kind + "</div></div>" +
     (it.adult ? '<span class="b-18">18+</span>' : "") + extra + "</div>" +
     '<p class="stat" hidden></p>' +
@@ -166,6 +166,8 @@ function setNav(name) {
 
 // ---------- categories ----------
 const isBangla = (it) => it.lang === "Bangla";
+// Dubbed in Bangla (not films made in Bangla).
+const isBanglaDub = (it) => (it.lang === "Bangla" && (it.dub || /\bdub/i.test(it.title || ""))) || /\b(bangla|bengali)\s+dub/i.test(it.title || "");
 const CATS = {
   new: { title: "Latest Updates", sub: "The newest movies and series", s2: () => true, s4: "/home" },
   movies: { title: "Movies", sub: "All movies, new and old", s2: (it) => it.kind === "movie", s4: "/movies" },
@@ -175,6 +177,7 @@ const CATS = {
   korean: { title: "Korean", sub: "Korean movies and dramas", s2: (it) => it.lang === "Korean", s4: "/category/korean" , rt: "/categories/korean" },
   hindi: { title: "Hindi", sub: "Bollywood and Hindi dubbed", s2: (it) => it.lang === "Hindi", s4: "/category/bollywood" , rt: "/categories/bollywood" },
   south: { title: "South Indian", sub: "Tamil, Telugu, Malayalam", s2: (it) => it.lang === "Tamil" || it.lang === "Telugu", s4: "/category/south-indian" , rt: "/categories/tamil" },
+  dubbed: { title: "Bangla Dubbed", sub: "Every film and series dubbed in Bangla, from every server", s2: isBanglaDub, s4: "/language/bengali" },
   adult: { title: "18+", sub: "Only for adults (18 or older)", s2: () => false, s4: "/adult" },
   hollywood: { title: "Hollywood", sub: "English movies and series", s2: (it) => it.lang === "English", s4: "/category/hollywood" , rt: "/categories/hollywood" },
 };
@@ -186,7 +189,8 @@ async function catPage(key, page, noS4) {
   const [a, b, d] = await Promise.all([s2List(page), noS4 ? { items: [] } : s4List(c.s4, page), s7cat ? s7List(s7cat, page) : { items: [] }]);
   const s2 = a.items.filter(c.s2);
   const s7 = d.items.filter((it) => !it.adult && (key !== "new" || c.s2(it)));
-  return { items: remember(merge(s2, b.items, s7)), more: a.more || b.more || d.more, maxPage: a.maxPage || 0 };
+  const s4 = key === "dubbed" ? b.items.filter(isBanglaDub) : b.items;
+  return { items: remember(merge(s2, s4, s7)), more: a.more || b.more || d.more, maxPage: a.maxPage || 0 };
 }
 
 // ---------- home ----------
@@ -194,7 +198,7 @@ async function catPage(key, page, noS4) {
 // Only what the tabs above do not already have (All, Movies, Series, Anime, Bangla, Live TV, My List).
 const CHIPS = [
   ["#/c/hindi", "Hindi", "#ff8a3d"], ["#/c/hollywood", "Hollywood", "#6ea8ff"], ["#/c/south", "South Hindi", "#ff6b6b"],
-  ["#/c/korean", "Korean", "#f472b6"], ["#/c/adult", "18+", "#e50914"],
+  ["#/c/dubbed", "Bangla Dubbed", "#22c55e"], ["#/c/korean", "Korean", "#f472b6"], ["#/c/adult", "18+", "#e50914"],
 ];
 function catChips() {
   return '<nav class="cats" aria-label="Categories">' + CHIPS.filter((c) => partOn("adult") || c[0] !== "#/c/adult").map(([href, label, color, kind]) =>
@@ -229,9 +233,9 @@ async function home() {
   // Cinedor 1 (MovieBox) sections, then Cinedor 3 (download-only) when the Admin turned it on.
   const mbRows = s1Home();
   if (rowOn("mb") && srvOn("s1")) for (let i = 0; i < 4; i++) plan.push({ id: "mb" + i, title: "", items: mbRows.then((rows) => (rows[i] ? rows[i].items : [])), titleFrom: mbRows.then((rows) => (rows[i] ? rows[i].title : "")) });
-  if (cfg.s3On && rowOn("bd")) plan.push({ id: "bd", title: "Cinedor 3 · Download & Watch", items: s3List(1) });
+  if (cfg.s3On && rowOn("bd")) plan.push({ id: "bd", title: "Cinedor 3 · Download Only", items: s3List(1) });
   if (rowOn("s7") && srvOn("s7")) plan.push({ id: "s7", title: "New on Cinedor 7", items: s7List("new", 1).then((r) => r.items.filter((x) => !x.adult).slice(0, 24)) });
-  for (const k of ["series", "anime", "korean", "hindi", "south", "hollywood"]) {
+  for (const k of ["dubbed", "series", "anime", "korean", "hindi", "south", "hollywood"]) {
     if (!rowOn(k)) continue;
     plan.push({ id: k, title: CATS[k].title, items: catPageN(k, 1).then((r) => r.items.slice(0, 24)), more: k === "series" || k === "anime" ? "#/" + k : "#/c/" + k });
   }
@@ -430,11 +434,37 @@ function otherKeys(key) {
 // ---------- browse (numbered pages) ----------
 // One page here is a few pages of the Cinedor 2 list (fewer titles per list page in small
 // categories), so every page is about equally full. The page number is kept in the address.
-const SPAN = { new: 1, movies: 1, series: 3, anime: 6, bangla: 6, korean: 6, hindi: 3, south: 6, hollywood: 3 };
+const SPAN = { dubbed: 6, new: 1, movies: 1, series: 3, anime: 6, bangla: 6, korean: 6, hindi: 3, south: 6, hollywood: 3 };
 let lastMax = store.get("cd_maxpage", 650);
 // One page here: a page of the embed server's own category list (16 titles, real page count),
 // or for Latest / Movies / Series a page of the Cinedor 2 list.
+// Cinedor 3 (BDHD, download-only) in every category: its titles that fit, by their names
+// (the site's own search finds the language ones: "hindi", "korean", "bangla dubbed"…).
+const S3_CAT = {
+  new: ["", () => true], movies: ["", (it) => it.kind === "movie"], series: ["", (it) => it.kind === "series"],
+  bangla: ["bangla", (it) => isBangla(it) || /\b(bangla|bengali)\b/i.test(it.title)], dubbed: ["bangla dubbed", isBanglaDub],
+  hindi: ["hindi", (it) => it.lang === "Hindi" || /\bhindi\b/i.test(it.title)], korean: ["korean", (it) => it.lang === "Korean" || /\bkorean\b/i.test(it.title)],
+  south: ["tamil", (it) => /\b(tamil|telugu|malayalam|kannada)\b/i.test(it.title) || it.lang === "Tamil" || it.lang === "Telugu"],
+  hollywood: ["english", (it) => it.lang === "English" || /\benglish\b/i.test(it.title)],
+};
+async function s3For(key, n) {
+  const m = S3_CAT[key];
+  if (!m || !cfg.s3On || !srvOn("s3")) return [];
+  const list = await within(s3List(n, m[0] ? "&search=" + enc(m[0]) : ""), 15000).catch(() => null);
+  return (list || []).filter((it) => !it.adult && m[1](it));
+}
 async function catPageN(key, n, onPart) {
+  const s3 = s3For(key, n);
+  let last = null;
+  const part = onPart ? (items, total, fin) => { last = [items, total]; onPart(items, total, false); } : null;
+  const r = await catPageN0(key, n, part);
+  const extra = await s3;
+  const items = extra.length ? merge(r.items, extra) : r.items;
+  extra.forEach((it) => known.set(it.src + ":" + it.path, it));
+  if (onPart) onPart(items, (last && last[1]) || r.total, true);
+  return { ...r, items };
+}
+async function catPageN0(key, n, onPart) {
   const c = CATS[key];
   if (key === "adult") {
     const r = await adultList(n);
@@ -731,7 +761,7 @@ async function titlePage(src, path) {
     (story ? '<p class="story">' + esc(story) + "</p>" : "") +
     '<div class="actions">' +
     (pd ? '<button class="btn red" id="playBtn" type="button">' + icon.play + (last && isSeries ? " Continue S" + last.se + " E" + last.ep : " Watch Now") + "</button>"
-      : hasDl ? '<a class="btn red" href="#files" id="s3Play">' + icon.down + " Download & Watch</a>"
+      : hasDl ? '<a class="btn red" href="#files" id="s3Play">' + icon.down + " Download to Watch</a>"
       : '<a class="btn red" href="#appbox" id="s4Jump">' + icon.phone + " Watch in App</a>") +
     '<button class="btn glass" id="listBtn" type="button">' + (inList(it) ? icon.check + " In My List" : icon.plus + " My List") + "</button>" +
     (pd && hasDl ? '<a class="btn glass" href="#files" id="dlJump">' + icon.down + " Download</a>" : "") +
@@ -739,7 +769,10 @@ async function titlePage(src, path) {
     '<a class="btn glass" href="' + esc(appLink(it)) + '">' + icon.phone + " Open in App</a></div></div></div></article>" +
     '<section class="watch" id="watchBox" hidden><div id="inlineSlot"></div></section>' +
     (isSeries && pd ? '<section class="box"><h3>Episodes</h3>' + (seasons.length > 1 ? '<div class="chips" id="seasons" style="margin-bottom:12px"></div>' : "") + '<div class="chips" id="eps"></div></section>' : "") +
-    (hasDl ? '<section class="box" id="files"><h3>Download</h3><div id="fileList"></div></section>' : "") +
+    (hasDl ? '<section class="box" id="files"><h3>Download</h3>' +
+      // Cinedor 3 (BDHD) and other files with no stream: say plainly that they are watched after downloading.
+      (pd ? "" : '<div class="dl-only-note">' + icon.down + "<div><b>এই ভিডিওটি শুধু ডাউনলোড করে দেখা যাবে</b><span>অনলাইনে চালানো যাবে না। নিচের যেকোনো Quality চাপলে ডাউনলোড শুরু হবে, তারপর ফোনের প্লেয়ারে দেখো।</span></div></div>") +
+      '<div id="fileList"></div></section>' : "") +
     (pd || hasDl ? "" : '<section class="box" id="appbox"><h3>Watch in the Cinedor App</h3><p class="note">Watch and download it in the Cinedor app, free, in every quality.</p><div class="actions" style="margin-top:14px"><a class="btn primary" href="' + esc(appLink(it)) + '">' + icon.phone + " Open in App</a></div></section>") +
     '<section class="box" id="langBox"><h3>Audio</h3><div class="audio-row" id="audioRow">' + audioLine(it) + "</div></section>" +
     '<section class="box" id="castBox" hidden><h3>Cast</h3><div class="cast" id="castRow"></div></section>' +

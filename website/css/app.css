@@ -1309,3 +1309,11 @@ body.sub main { padding-top: 10px !important; }
 .my-pop .mp-x { position: absolute; top: 10px; right: 10px; width: 34px; height: 34px; border-radius: 50%; border: 0; background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 20px; cursor: pointer; }
 .my-pop .btn { width: 100%; justify-content: center; }
 .card .pic span.b-trend svg { width: 11px; height: 11px; fill: #fff; stroke: none; }
+
+/* Cinedor 3 (BDHD): download only */
+.card .pic span.b-dlonly { display: inline-flex; align-items: center; gap: 3px; padding: 3px 7px; border-radius: 7px; font-size: 10px; font-weight: 800; letter-spacing: 0.04em; color: #fff; background: linear-gradient(135deg, #0ea5e9, #2563eb); box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35); white-space: nowrap; }
+.card .pic span.b-dlonly svg { width: 11px; height: 11px; fill: none; stroke: #fff; stroke-width: 2.6; }
+.dl-only-note { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; margin: 0 0 14px; border-radius: 14px; background: rgba(37, 99, 235, 0.1); border: 1px solid rgba(37, 99, 235, 0.3); }
+.dl-only-note > svg { width: 22px; height: 22px; flex: none; color: #2563eb; stroke: currentColor; fill: none; stroke-width: 2.2; margin-top: 2px; }
+.dl-only-note b { display: block; font-size: 15px; }
+.dl-only-note span { display: block; font-size: 13.5px; color: var(--text2, #555); margin-top: 2px; }

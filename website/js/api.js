@@ -193,7 +193,8 @@ function apply(raw) {
   // server4 = Cinedor 3 (bdhdmusic23, off unless turned on).
   cfg.s1On = on.server1 !== false;
   cfg.s4On = on.server3 !== false;
-  cfg.s3On = on.server4 === true || OVERRIDE.s3On === true;
+  // Cinedor 3 (BDHD) is on for the website (download-only); Website Admin → Servers turns it off.
+  cfg.s3On = OVERRIDE.s3On !== false;
   applySite();
   cfg.s3Urls = String(raw.server4Url || "").split(/[\s,;]+/).map((u) => u.replace(/\/+$/, "")).filter((u) => u.startsWith("https://"));
 }
@@ -337,7 +338,9 @@ async function adultSet() {
   return adultLoading;
 }
 export function isAdult(it) {
-  return ADULT_WORDS.test(it.title || "") || ADULT_POSTER.test(it.poster || "") || (it.src === "s4" && !!adult && adult.has(it.id));
+  // Cinedor 3 (BDHD) writes "UNCUT" on dubbed films (the full cut): that word alone is not 18+ there.
+  const t = it.src === "s3" ? String(it.title || "").replace(/\buncut\b/gi, "") : it.title || "";
+  return ADULT_WORDS.test(t) || ADULT_POSTER.test(it.poster || "") || (it.src === "s4" && !!adult && adult.has(it.id));
 }
 export async function isAdultTitle(it) { await adultSet(); return isAdult(it); }
 // 18+ titles stay in the lists, marked: their posters are blurred and they open only after
@@ -635,7 +638,8 @@ const decode = (h) => { const el = document.createElement("textarea"); el.innerH
 function bdRead(o) {
   const raw = decode((o.title && o.title.rendered) || "").replace(/\s+/g, " ").trim();
   if (!raw || /zip/i.test(raw)) return null;
-  if ((o.categories || []).some((c) => c === 7 || c === 8 || c === 2163) || ADULT_WORDS.test(raw)) return null;
+  // "UNCUT" on this site means the full cut of a dubbed film, not an adult one.
+  if ((o.categories || []).some((c) => c === 7 || c === 8 || c === 2163) || ADULT_WORDS.test(raw.replace(/\buncut\b/gi, ""))) return null;
   const html = (o.content && o.content.rendered) || "";
   const doc = new DOMParser().parseFromString(html, "text/html");
   const m = raw.match(/^(.*?)[\s(\[]*\b((?:19|20)\d\d)\b/);
