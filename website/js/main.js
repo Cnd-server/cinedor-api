@@ -822,9 +822,18 @@ async function titlePage(src, path) {
       (quick.poster ? '<img class="poster" src="' + esc(thumb(quick.poster, 520)) + '" alt="" referrerpolicy="no-referrer" onerror="this.classList.add(\'gone\')">' : '<div class="poster"></div>') +
       '<div><span class="tag">' + esc(quick.kind === "movie" ? "Movie" : kindLabel[quick.kind] || "Title") + "</span><h1>" + esc(quick.name) + "</h1>" +
       '<div class="meta">' + [quick.year, quick.dub ? (langBn(quick.lang) + " Dubbed").trim() : langBn(quick.lang)].filter(Boolean).map((m) => '<span class="tag">' + esc(m) + "</span>").join("") + "</div>" +
-      '<div class="actions"><span class="btn red loading-btn"><span class="spin sm"></span> Finding the video on every server…</span></div></div></div></article>'
+      '<div class="actions"><button class="btn red" id="quickPlay" type="button">' + icon.play + " Watch Now</button></div></div></div></article>"
     : '<div class="detail"><div class="detail-in"><div class="skel"></div><div><div class="spin" style="margin:60px auto"></div></div></div></div>';
   const token = route.token;
+  // Watch Now is there at once. Tapped before the servers answer: it waits, then plays by itself.
+  let wantPlay = false;
+  const qp = document.getElementById("quickPlay");
+  if (qp) qp.onclick = () => {
+    wantPlay = true;
+    qp.disabled = true;
+    qp.classList.add("loading-btn");
+    qp.innerHTML = '<span class="spin sm"></span> Loading…';
+  };
   let it = base, d = null, api = null, rtDirect = null;
   // Everything comes from the Cinedor API: the story, the episodes, the player and the download page.
   // No real video address ever reaches this page.
@@ -957,7 +966,7 @@ async function titlePage(src, path) {
   let drawFiles = () => {};
   if (hasDl) {
     const box = document.getElementById("fileList");
-    const sub = (f) => [f.mkv ? "MKV" : f.format && f.format !== "PAGE" ? f.format : "", f.size].filter(Boolean).join(" · ");
+    const sub = (f) => [f.mkv || (f.src === "s7" && f.format === "PAGE") ? "MKV" : f.format && f.format !== "PAGE" ? f.format : "", f.size].filter(Boolean).join(" · ");
     const openWith = async (b, make) => {
       // The window is opened at once (phones block windows opened later) and gets the address when it is ready.
       const win = window.open("about:blank", "_blank");
@@ -994,7 +1003,11 @@ async function titlePage(src, path) {
       const s1 = (f) => (f.src === "s1" ? 1 : 0);
       const bnFirst = (f) => (it.dub && /bangla/i.test(f.lang || "") ? 0 : 1);
       // Every quality, best first. "Auto" is a stream for the player, not a file.
-      const fl = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()) && (!f.src || f.own || srvOn(f.src)))
+      // MovieBox (Cinedor 1) does not let its files be opened from a browser (HTTP 429):
+      // when another server has the film, its files are not shown.
+      const okList = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()) && (!f.src || f.own || srvOn(f.src)));
+      const others = okList.some((f) => f.own || f.src !== "s1");
+      const fl = okList.filter((f) => !others || f.own || f.src !== "s1")
         .sort((a, b) => qNum(b.quality) - qNum(a.quality) || bnFirst(a) - bnFirst(b) || s1(a) - s1(b) || (b.size ? 1 : 0) - (a.size ? 1 : 0));
       // The ticket header: episode, and the language when every file has the same one.
       const langs = [...new Set(fl.map((f) => f.lang).filter(Boolean))];
@@ -1105,6 +1118,14 @@ async function titlePage(src, path) {
   }
   const pb = document.getElementById("playBtn");
   if (pb) pb.onclick = () => { start(); };
+  // Watch Now was tapped while the page was loading: play now (or show the files / the app box).
+  if (wantPlay && token === route.token) {
+    if (pb) start();
+    else {
+      const to = document.getElementById(hasDl ? "files" : "watchBox") || document.getElementById("appbox");
+      if (to && !to.hidden) to.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
 
   // More like this: same kind and language.
   const key = it.lang === "Bangla" ? "bangla" : it.kind === "series" ? "series" : it.kind === "anime" ? "anime" : it.lang === "Hindi" ? "hindi" : it.lang === "Korean" ? "korean" : "movies";
