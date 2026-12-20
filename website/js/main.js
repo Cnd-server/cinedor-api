@@ -3,17 +3,20 @@
 import {
   cfg, loadConfig, sectionOn, store, enc, merge, s2Home, s2List, s2Search, s2Detail, s2Qualities, mkvOnly, dubsOnS2, vixFor, vixUrl,
   s4List, s4Detail, findOnS2, findOnS3, isAdultTitle, searchAll, s1Home, s1Detail, s3List, s3Detail, channels, cleanName, yearOf, langOf, isDub, storyEdit,
-  s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, infoFor, ratingFor, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
+  site, srvOn, rowOn, partOn, s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, infoFor, ratingFor, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
 } from "./api.js";
 import { play, qNum, closePlayer, preparePlayer, showFail, setDubs } from "./player.js";
 import { resolveTitle, playerUrl, downloadPage, downloadFile, episodeFiles } from "./cinedor.js";
+import { startSite } from "./site.js";
 
 const view = document.getElementById("view");
-const PHONE_APK = "/app.apk";
+// The app files: Website Admin → Site & app can point them elsewhere.
+const apkOf = (k, d) => (site.c.apps && site.c.apps[k]) || d;
+const phoneApk = () => apkOf("phone", "/app.apk");
 // The website shows the catalog only: no video plays and nothing downloads here, every title is
 // watched in the Cinedor app (the owner's choice). Set to true to bring playing back.
 const WEB_PLAY = true;
-const TV_APK = "/tv.apk";
+const tvApk = () => apkOf("tv", "/tv.apk");
 const PKG = "com.aistudio.cinepulse.kxmrvq";
 
 // ---------- helpers ----------
@@ -75,6 +78,7 @@ const posterImg = (src, w, cls = "") => {
 // Poster card: pin, quality, rating, the Admin's caption, language and type on the poster;
 // views and "added" time under it (filled in by fillStats). The Admin app can turn each part off.
 function card(it, extra = "") {
+  if (it && it.src && !srvOn(it.src)) return "";
   const pin = webOpt("pinBadge") ? pinOf(it) : null;
   const cap = webOpt("caption") ? ((pinOf(it) || {}).caption || it.caption || "") : "";
   const q = webOpt("quality") ? qualityTag(it.title) : "";
@@ -188,7 +192,7 @@ const CHIPS = [
   ["#/c/korean", "Korean", "#f472b6"], ["#/c/adult", "18+", "#e50914"],
 ];
 function catChips() {
-  return '<nav class="cats" aria-label="Categories">' + CHIPS.map(([href, label, color, kind]) =>
+  return '<nav class="cats" aria-label="Categories">' + CHIPS.filter((c) => partOn("adult") || c[0] !== "#/c/adult").map(([href, label, color, kind]) =>
     '<a class="cat' + (kind ? " " + kind : "") + '" href="' + href + '" style="--c:' + color + '">' +
     (kind === "info" ? '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>' : "<i></i>") +
     esc(label) + "</a>").join("") + "</nav>";
@@ -202,7 +206,7 @@ async function home() {
   const rows = document.getElementById("rows");
   const plan = [];
   const cont = store.get("cd_cont", []);
-  if (WEB_PLAY && sectionOn("continueWatching") && cont.length) plan.push({ id: "cont", title: "Continue Watching", items: Promise.resolve(cont), more: "#/list" });
+  if (WEB_PLAY && sectionOn("continueWatching") && rowOn("cont") && cont.length) plan.push({ id: "cont", title: "Continue Watching", items: Promise.resolve(cont), more: "#/list" });
   // New uploads as a big grid, the Admin's pinned titles first.
   const pinned = (cfg.raw.pinned || []).filter((p) => p && p.title);
   const s2h = s2Home();
@@ -215,13 +219,14 @@ async function home() {
   const newNow = () => merge(got.pin || [], got.s2 || [], got.s4 || [], got.s7 || []).slice(0, 12);
   const partial = [s2h.then((l) => (got.s2 = l)), s4h.then((l) => (got.s4 = l)), s7h.then((l) => (got.s7 = l)), pinP.then((l) => (got.pin = l))].map((p) => p.catch(() => null).then(newNow));
   plan.push({ id: "new", title: "Latest Updates", grid: true, items: Promise.all([pinP, fresh]).then(([p, l]) => merge(p, l).slice(0, 12)), partial, more: "#/c/new" });
-  if (sectionOn("banglaLatest")) plan.push({ id: "bangla", title: "New Bangla & Dubbed", items: Promise.all([s2h, s2List(1), s2List(2), s4List("/language/bengali", 1)]).then(([h, a, b, c]) => merge(h.filter(isBangla), a.items.filter(isBangla), b.items.filter(isBangla), c.items)), more: "#/bangla" });
+  if (sectionOn("banglaLatest") && rowOn("bangla")) plan.push({ id: "bangla", title: "New Bangla & Dubbed", items: Promise.all([s2h, s2List(1), s2List(2), s4List("/language/bengali", 1)]).then(([h, a, b, c]) => merge(h.filter(isBangla), a.items.filter(isBangla), b.items.filter(isBangla), c.items)), more: "#/bangla" });
   // Cinedor 1 (MovieBox) sections, then Cinedor 3 (download-only) when the Admin turned it on.
   const mbRows = s1Home();
-  for (let i = 0; i < 4; i++) plan.push({ id: "mb" + i, title: "", items: mbRows.then((rows) => (rows[i] ? rows[i].items : [])), titleFrom: mbRows.then((rows) => (rows[i] ? rows[i].title : "")) });
-  if (cfg.s3On) plan.push({ id: "bd", title: "Cinedor 3 · Download & Watch", items: s3List(1) });
-  plan.push({ id: "s7", title: "New on Cinedor 7", items: s7List("new", 1).then((r) => r.items.filter((x) => !x.adult).slice(0, 24)) });
+  if (rowOn("mb") && srvOn("s1")) for (let i = 0; i < 4; i++) plan.push({ id: "mb" + i, title: "", items: mbRows.then((rows) => (rows[i] ? rows[i].items : [])), titleFrom: mbRows.then((rows) => (rows[i] ? rows[i].title : "")) });
+  if (cfg.s3On && rowOn("bd")) plan.push({ id: "bd", title: "Cinedor 3 · Download & Watch", items: s3List(1) });
+  if (rowOn("s7") && srvOn("s7")) plan.push({ id: "s7", title: "New on Cinedor 7", items: s7List("new", 1).then((r) => r.items.filter((x) => !x.adult).slice(0, 24)) });
   for (const k of ["series", "anime", "korean", "hindi", "south", "hollywood"]) {
+    if (!rowOn(k)) continue;
     plan.push({ id: k, title: CATS[k].title, items: catPageN(k, 1).then((r) => r.items.slice(0, 24)), more: k === "series" || k === "anime" ? "#/" + k : "#/c/" + k });
   }
   rows.innerHTML = plan.map((r) =>
@@ -276,8 +281,9 @@ async function pinnedItems(pins) {
 
 function showNotice(n) {
   const el = document.getElementById("notice");
+  const link = /^https?:\/\//.test(n.link || "") ? ' <a class="btn red" style="height:34px;margin-top:8px" href="' + esc(n.link) + '" target="_blank" rel="noopener">' + esc(n.linkText || "Open") + "</a>" : "";
   el.innerHTML = "<b>" + esc(n.title || "") + "</b>" + esc(n.message) +
-    ' <button class="btn" style="height:34px;margin-top:8px" type="button">' + esc(n.buttonText || "OK") + "</button>";
+    ' <button class="btn" style="height:34px;margin-top:8px" type="button">' + esc(n.buttonText || "OK") + "</button>" + link;
   el.hidden = false;
   el.querySelector("button").onclick = () => { el.hidden = true; store.set("cd_seen_notice", n.id || "x"); };
 }
@@ -316,7 +322,7 @@ function appPopup() {
       "<p class=\"ap-sub\">Faster and smoother on your phone, and free.</p>" +
       '<ul class="ap-list">' + feats.map((f) => '<li><span class="ic">' + f[0] + "</span>" + esc(f[1]) + "</li>").join("") + "</ul>" +
       '<div class="ap-actions">' + (released
-        ? '<a class="btn red ap-go" href="' + PHONE_APK + '">' + icon.down + " Get the free app</a>"
+        ? '<a class="btn red ap-go" href="' + phoneApk() + '">' + icon.down + " Get the free app</a>"
         : '<a class="btn red ap-go" href="#/app">' + icon.phone + " See the release time</a>") +
       '<button class="ap-later" type="button">Not now</button></div>' +
       '<p class="ap-foot"><b>Free</b> · No signup · No Play Store needed</p></div></div>';
@@ -487,7 +493,7 @@ function pager(key, n, total) {
 }
 function browse(key, nav, pageNo) {
   const c = CATS[key];
-  if (!c) return notFound();
+  if (!c || (key === "adult" && !partOn("adult"))) return notFound();
   if (key === "adult" && !ageOk()) return ageGate(() => browse(key, nav, pageNo));
   setNav(nav || key);
   const n = Math.max(1, Math.floor(Number(pageNo) || 1));
@@ -794,7 +800,7 @@ async function titlePage(src, path) {
       // their host often sends the video to play in the browser instead of saving it.
       const s1 = (f) => (f.src === "s1" ? 1 : 0);
       // Every quality, best first. "Auto" is a stream for the player, not a file.
-      const fl = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()))
+      const fl = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()) && (!f.src || srvOn(f.src)))
         .sort((a, b) => qNum(b.quality) - qNum(a.quality) || s1(a) - s1(b) || (b.size ? 1 : 0) - (a.size ? 1 : 0));
       const head = ep ? '<p class="note" style="margin:0 0 10px">Episode ' + String(ep).padStart(2, "0") + (se > 1 ? " · Season " + se : "") + "</p>" : "";
       box.innerHTML = fl.length
@@ -1110,7 +1116,7 @@ function appPage() {
     ? '<div class="count-head">RELEASING IN</div><div class="countdown" id="countdown">' +
       ["Days", "Hours", "Minutes", "Seconds"].map((u) => '<div><b>00</b><span>' + u + "</span></div>").join("") + "</div>" +
       '<p class="dl-note">Release: ' + esc(bnTime(rel)) + '</p><button class="dl-btn wait" type="button" disabled>' + icon.down + "<span>Available after release</span></button>"
-    : '<a class="dl-btn" href="' + PHONE_APK + '">' + icon.down + "<span>Download App</span>" + icon.right + '</a><p class="dl-note">Tap the button to download</p>';
+    : '<a class="dl-btn" href="' + phoneApk() + '">' + icon.down + "<span>Download App</span>" + icon.right + '</a><p class="dl-note">Tap the button to download</p>';
   const feats = [
     [icon.bolt, "Fast & Smooth", "One-tap play, Bangla, Hindi and English audio, 480p up to 4K."],
     [icon.down, "Download & Watch", "Save movies and episodes on your phone to watch offline."],
@@ -1121,7 +1127,7 @@ function appPage() {
     '<div class="dl-grid">' +
     appCard({ cls: "phone", kicker: Date.now() < rel ? "COMING SOON" : "NOW AVAILABLE", name: "Cinedor Mobile App", line: "Your favourite Cinedor, all new on your phone", devices: "Android Phone · Tablet", box: '<div id="phoneBox">' + phoneBox() + "</div>" }) +
     appCard({ cls: "tv", kicker: "NOW AVAILABLE", name: "Cinedor TV App", line: "Movies and live TV on the big screen, all with your remote", devices: "Android TV · Google TV · TV Box",
-      box: '<a class="dl-btn tv" href="' + TV_APK + '">' + icon.tv + "<span>Download TV App</span>" + icon.right + '</a><p class="dl-note">On your TV, open the Downloader app and type: <b>' + esc(location.host + TV_APK) + "</b></p>" + esc(TV_APK) + "</b></p>" }) +
+      box: '<a class="dl-btn tv" href="' + tvApk() + '">' + icon.tv + "<span>Download TV App</span>" + icon.right + '</a><p class="dl-note">On your TV, open the Downloader app and type: <b>' + esc(/^https?:/.test(tvApk()) ? tvApk().replace(/^https?:\/\//, "") : location.host + tvApk()) + "</b></p>" }) +
     "</div>" +
     '<div class="cards3">' + feats.map((f) => '<div class="feature"><div class="ic">' + f[0] + "</div><h3>" + f[1] + "</h3><p>" + f[2] + "</p></div>").join("") + "</div>" +
     '<div class="cards3"><section class="box" style="margin:0"><h3>Install on Phone</h3><ol class="steps">' +
@@ -1174,7 +1180,7 @@ function notFound() {
 }
 
 function maintenance(m) {
-  view.innerHTML = '<div class="empty" style="padding:90px 16px"><b>Under maintenance</b>' + esc(m.message || "") + "</div>";
+  view.innerHTML = '<div class="empty" style="padding:90px 16px"><b>' + esc(m.title || "Under maintenance") + "</b>" + esc(m.message || "") + "</div>";
 }
 
 // ---------- router ----------
@@ -1203,7 +1209,7 @@ function router() {
   else if (parts[0] === "c") browse(parts[1], "", q.get("p"));
   else if (parts[0] === "search") search(q.get("q") || "");
   else if (parts[0] === "t" && parts.length >= 3) titlePage(parts[1], decodeURIComponent(parts.slice(2).join("/")));
-  else if (parts[0] === "tv") tvPage(q.get("g") || "");
+  else if (parts[0] === "tv") { if (partOn("liveTv")) tvPage(q.get("g") || ""); else notFound(); }
   else if (parts[0] === "list") listPage();
   else if (parts[0] === "app") appPage();
   else if (parts[0] === "about") aboutPage();
@@ -1233,6 +1239,7 @@ const wasDown = !!(cfg.raw.maintenance && cfg.raw.maintenance.enabled);
 const ready = loadConfig();
 if (hadConfig) router();
 ready.then(() => {
+  startSite();
   const down = !!(cfg.raw.maintenance && cfg.raw.maintenance.enabled);
   if (!hadConfig || down !== wasDown) router();
 });

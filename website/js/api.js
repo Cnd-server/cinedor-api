@@ -6,7 +6,7 @@ const DEFAULT_S2 = "https://cinedor-server2.khanbhai19u.workers.dev";
 const DEFAULT_S4 = "https://serverofficial3.cinedor.workers.dev";
 // A test page may point the site at other workers before it loads.
 const OVERRIDE = (typeof window !== "undefined" && window.CINEDOR_OVERRIDES) || {};
-import { apiList, apiSearch } from "./cinedor.js";
+import { apiList, apiSearch, API } from "./cinedor.js";
 
 export const enc = encodeURIComponent;
 
@@ -52,14 +52,38 @@ export const cfg = { s2: OVERRIDE.s2 || DEFAULT_S2, s4: OVERRIDE.s4 || DEFAULT_S
 
 export async function loadConfig() {
   const saved = store.get("cd_cfg", null);
-  if (saved) apply(saved);
-  const j = await getJson(CONFIG_URL, 10000);
+  const savedSite = store.get("cd_site", null);
+  if (savedSite) site.c = savedSite;
+  if (saved || savedSite) apply(saved || {});
+  // The app's config and the Website Admin settings, both at once.
+  const [j, sc] = await Promise.all([getJson(CONFIG_URL, 10000), getJson(API + "/site/config", 8000)]);
+  if (sc && typeof sc === "object" && sc.v) { site.c = sc; store.set("cd_site", sc); }
+  let raw = saved || {};
   try {
-    const raw = JSON.parse(j.fields.json.stringValue);
+    raw = JSON.parse(j.fields.json.stringValue);
     store.set("cd_cfg", raw);
-    apply(raw);
   } catch (e) {}
+  apply(raw);
   return cfg;
+}
+
+// ---------- Website Admin (API /site-admin) ----------
+// Ads, Facebook / Telegram links, notice, servers, sections, maintenance, site name and app links.
+// Once it has been saved there, it is used in place of the app's notice and maintenance switch.
+export const site = { c: {} };
+export function srvOn(src) { const s = site.c.servers || {}; return s[src] !== false; }
+export function rowOn(id) { const r = (site.c.sections && site.c.sections.rows) || {}; return r[id] !== false; }
+export function partOn(name) { const s = site.c.sections || {}; return s[name] !== false; }
+function applySite() {
+  const c = site.c || {};
+  if (!c.saved) return;
+  const m = c.maintenance || {}, n = c.notice || {};
+  cfg.raw = { ...cfg.raw };
+  cfg.raw.maintenance = { enabled: !!m.on, title: m.title || "", message: m.message || "" };
+  cfg.raw.announcement = { enabled: !!n.on, id: n.id || "site", title: n.title || "", message: n.text || "", link: n.link || "", linkText: n.linkText || "" };
+  if (!srvOn("s1")) cfg.s1On = false;
+  if (!srvOn("s4")) cfg.s4On = false;
+  if (!srvOn("s3")) cfg.s3On = false;
 }
 
 function apply(raw) {
@@ -73,6 +97,7 @@ function apply(raw) {
   cfg.s1On = on.server1 !== false;
   cfg.s4On = on.server3 !== false;
   cfg.s3On = on.server4 === true || OVERRIDE.s3On === true;
+  applySite();
   cfg.s3Urls = String(raw.server4Url || "").split(/[\s,;]+/).map((u) => u.replace(/\/+$/, "")).filter((u) => u.startsWith("https://"));
 }
 
