@@ -46,18 +46,26 @@ export function resolveTitle(it) {
     "&year=" + enc(it.year || "") + "&kind=" + enc(it.kind === "movie" ? "movie" : "series");
   const p = call(q).then((r) => {
     if (!r || !r.ok) { known.delete(k); return null; }
+    // MovieBox (Cinedor 1) videos are never used here: its files refuse browsers (HTTP 429).
+    // Its posters stay; the film plays and downloads from the other servers that have it.
+    const no1 = (l) => (l || []).filter((x) => x && x.src !== "s1");
+    // Files keep their number in the API's list (the download page picks by it): numbered first, then left out.
+    const files1 = (l) => (l || []).map(fileOf).filter((f) => f.src !== "s1");
+    r = { ...r, streamOptions: no1(r.streamOptions), episodes: (r.episodes || []).map((e) => (e ? { ...e, streams: no1(e.streams) } : e)) };
     const eps = (r.episodes || []).filter((e) => e && e.episode > 0);
     const playsEp = eps.some((e) => (e.streams || []).length);
-    const files = (r.downloadOptions || []).length + eps.reduce((n, e) => n + (e.downloads || []).length, 0);
+    const files = files1(r.downloadOptions).length + eps.reduce((n, e) => n + files1(e.downloads).length, 0);
     return {
       item: r.item || null,
       synopsis: r.synopsis || "",
-      qualities: r.qualities || [],
+      // Only the qualities the other servers have (MovieBox's are not offered here).
+      qualities: (r.qualities || []).filter((q) => (r.streamOptions || []).concat(r.downloadOptions || [], ...eps.map((e) => (e.streams || []).concat(e.downloads || [])))
+        .some((x) => x && x.src !== "s1" && String(x.quality || "").toLowerCase() === String(q).toLowerCase())),
       languages: r.languages || [],
-      episodes: eps.map((e) => ({ season: e.season || 1, episode: e.episode, title: e.title || "", plays: (e.streams || []).length > 0, files: (e.downloads || []).map(fileOf) })),
+      episodes: eps.map((e) => ({ season: e.season || 1, episode: e.episode, title: e.title || "", plays: (e.streams || []).length > 0, files: files1(e.downloads) })),
       plays: (r.streamOptions || []).length > 0 || playsEp,
       downloads: files > 0,
-      files: (r.downloadOptions || []).map(fileOf),
+      files: files1(r.downloadOptions),
     };
   });
   known.set(k, p);
@@ -111,7 +119,7 @@ export async function downloadFile(it, f, se, ep) {
 // The files of one episode that was not opened yet (the API gives the first ones with the title).
 export async function episodeFiles(it, se, ep) {
   const r = await call("/u/episode?src=" + enc(it.src) + "&id=" + enc(it.path || it.id) + "&name=" + enc(it.title || it.name || "") + "&se=" + se + "&ep=" + ep, {}, 30000);
-  return ((r && r.ok && r.episode && r.episode.downloads) || []).map(fileOf);
+  return ((r && r.ok && r.episode && r.episode.downloads) || []).map(fileOf).filter((f) => f.src !== "s1");
 }
 
 // New titles this website showed: they wait in Website Admin → Posters until the owner adds them.

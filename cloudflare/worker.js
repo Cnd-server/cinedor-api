@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.5.9";
+const VERSION = "3.5.10";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -1998,6 +1998,9 @@ function twinNames(item, nameHint, src, id) {
     const sameYear = !!item.year && !!h.year && String(h.year) === String(item.year);
     if (part.has(k) && sameYear) return true;
     const kindOk = !h.kind || !item.kind || (h.kind === "movie") === (item.kind === "movie");
+    // The other server adds a subtitle: "Maatrubhumi: May War Rest in Peace" is "Maatrubhumi" of the same year.
+    const hHead = tight(String(noSeason((h.name || h.title) || "")).split(/\s*(?::|\s[-–|]\s)\s*/)[0]);
+    if (sameYear && kindOk && hHead.length >= 4 && full.has(hHead)) return true;
     return sameYear && kindOk && heads.has(headOf(h.name || h.title || ""));
   };
   return { queries, same };
@@ -4057,6 +4060,16 @@ async function cachedResolve(route, sp, ctx) {
   return body;
 }
 
+function dropS1Streams(body) {
+  if (!body || !body.ok) return body;
+  const no1 = (list) => (Array.isArray(list) ? list.filter((x) => x && x.src !== "s1") : list);
+  const out = { ...body };
+  if (Array.isArray(body.streamOptions)) { out.streamOptions = no1(body.streamOptions); out.bestStream = out.streamOptions[0] || null; }
+  if (body.episode && Array.isArray(body.episode.streams)) { const st = no1(body.episode.streams); out.episode = { ...body.episode, streams: st, bestStream: st[0] || null }; }
+  if (Array.isArray(body.episodes)) out.episodes = body.episodes.map((e) => (e && Array.isArray(e.streams) ? { ...e, streams: no1(e.streams) } : e));
+  return out;
+}
+
 async function preloadWatchData(url, ctx, request) {
   const p = url.searchParams;
   const src = String(p.get("src") || "").trim().toLowerCase();
@@ -4069,6 +4082,9 @@ async function preloadWatchData(url, ctx, request) {
     let body = await cachedResolve(isEp ? "/u/episode" : "/u/resolve", p, ctx);
     if (!body || !body.ok) return { ok: false, error: (body && body.error) || "Could not find this video." };
     body = await siteFilterStreams(body, src, id, se, ep).catch(() => body);
+    // On the website, MovieBox (S1) videos are never played: its files refuse browsers (HTTP 429).
+    // The film plays from the other servers that have it.
+    if (p.get("ui") === "site") body = dropS1Streams(body);
     const locked = await applyWorkerPlayerLock(body, url.origin, isEp ? p : null, viewerIpk(request));
     return await sealForWeb(locked, url.origin, viewerIpk(request));
   } catch (e) {

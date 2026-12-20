@@ -1003,11 +1003,8 @@ async function titlePage(src, path) {
       const s1 = (f) => (f.src === "s1" ? 1 : 0);
       const bnFirst = (f) => (it.dub && /bangla/i.test(f.lang || "") ? 0 : 1);
       // Every quality, best first. "Auto" is a stream for the player, not a file.
-      // MovieBox (Cinedor 1) does not let its files be opened from a browser (HTTP 429):
-      // when another server has the film, its files are not shown.
-      const okList = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()) && (!f.src || f.own || srvOn(f.src)));
-      const others = okList.some((f) => f.own || f.src !== "s1");
-      const fl = okList.filter((f) => !others || f.own || f.src !== "s1")
+      // MovieBox (Cinedor 1) files are never shown: they refuse browsers (HTTP 429).
+      const fl = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()) && (f.own || (f.src !== "s1" && (!f.src || srvOn(f.src)))))
         .sort((a, b) => qNum(b.quality) - qNum(a.quality) || bnFirst(a) - bnFirst(b) || s1(a) - s1(b) || (b.size ? 1 : 0) - (a.size ? 1 : 0));
       // The ticket header: episode, and the language when every file has the same one.
       const langs = [...new Set(fl.map((f) => f.lang).filter(Boolean))];
