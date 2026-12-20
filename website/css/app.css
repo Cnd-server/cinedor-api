@@ -1404,10 +1404,20 @@ body.sub main { padding-top: 10px !important; }
 .ex-btn svg.flag { stroke: none; stroke-width: 1; }
 
 /* Player tools row under the video: episodes on the left, quality / speed / settings on the right */
-.embed-box .srv.p-tools { flex-wrap: nowrap; overflow-x: auto; align-items: center; }
-.p-tools .p-sp { flex: 1 1 auto; min-width: 4px; }
-.p-tools .p-t { display: inline-flex; align-items: center; gap: 6px; }
+.embed-box .srv.p-tools { flex-wrap: nowrap; overflow: visible; align-items: center; gap: 8px; padding: 10px 12px 12px; }
+.p-tools .p-sp { flex: 1 1 auto; min-width: 0; }
+.p-tools .chip { flex: 0 0 auto; height: 40px; padding: 0 14px; border-radius: 12px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; white-space: nowrap; }
 .p-tools .p-t[hidden] { display: none; }
-.p-tools .p-t svg { width: 17px; height: 17px; flex: none; }
-.p-tools .p-t b { font-weight: 700; font-size: 12.5px; }
-@media (max-width: 520px) { .p-tools .p-t[data-pg="main"] b { display: none; } }
+.p-tools .p-t svg { width: 18px; height: 18px; flex: none; }
+.p-tools .p-t b { font-weight: 700; font-size: 13px; line-height: 1; }
+.p-tools .p-t[data-pg="main"] { width: 40px; padding: 0; }
+.p-tools .p-t[data-pg="main"] b { display: none; }
+@media (max-width: 420px) {
+  .p-tools .chip { height: 38px; padding: 0 11px; }
+  .p-tools .p-t[data-pg="main"] { width: 38px; padding: 0; }
+  .p-tools #ptQ svg, .p-tools #ptS b { display: none; }
+}
+
+/* The audio of each download file */
+.file .f-lang { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px; font-style: normal; font-size: 11.5px; font-weight: 700; vertical-align: 2px; background: rgba(56, 189, 248, 0.14); color: #38bdf8; }
+.file .f-lang.bn { background: rgba(34, 197, 94, 0.16); color: #22c55e; }

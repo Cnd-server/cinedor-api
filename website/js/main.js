@@ -59,6 +59,16 @@ function remember(list) { for (const it of list) known.set(itemKey(it), it); ret
 
 const LANG_BN = {};
 const langBn = (l) => LANG_BN[l] || l || "";
+// The language tag on a title page: what its files really are when the API listed them
+// (one server may call a film "Bangla Dubbed" while every file found is Hindi).
+function audioTag(it, d) {
+  const own = it.dub ? (langBn(it.lang) + " Dubbed").trim() : langBn(it.lang);
+  const files = ((d && d.files) || []).concat(...((d && d.episodes) || []).map((e) => e.files || []));
+  const langs = [...new Set(files.map((f) => f.lang).filter(Boolean))];
+  if (!langs.length) return own;
+  langs.sort((a, b) => (/bangla/i.test(b) ? 1 : 0) - (/bangla/i.test(a) ? 1 : 0));
+  return langs.slice(0, 3).join(" / ");
+}
 const kindLabel = { series: "Series", anime: "Anime", movie: "" };
 // Small, fast copies of posters: MovieBox's own image server resizes; other hosts go through
 // wsrv.nl (a free image resizer). If the small copy fails, the original is used.
@@ -825,7 +835,7 @@ async function titlePage(src, path) {
   const lastKey = "cd_last:" + itemKey(it);
   const last = store.get(lastKey, null);
   if (last && seasons.includes(last.se)) state.se = last.se;
-  const metas = [it.rating && Number(it.rating) > 0 ? "IMDb " + Number(it.rating).toFixed(1) : "", d && d.country, it.year, it.dub ? (langBn(it.lang) + " Dubbed").trim() : langBn(it.lang), isSeries ? seasons.length + (seasons.length === 1 ? " season · " : " seasons · ") + eps.length + " episodes" : kindLabel[it.kind],
+  const metas = [it.rating && Number(it.rating) > 0 ? "IMDb " + Number(it.rating).toFixed(1) : "", d && d.country, it.year, audioTag(it, d), isSeries ? seasons.length + (seasons.length === 1 ? " season · " : " seasons · ") + eps.length + " episodes" : kindLabel[it.kind],
     ...((d && d.qualities) || []).slice(0, 3)].filter(Boolean);
   view.innerHTML =
     '<article class="detail"><div class="bg" style="background-image:url(\'' + esc(thumb(poster, 240)) + '\')"></div><div class="detail-in">' +
@@ -954,12 +964,13 @@ async function titlePage(src, path) {
       // Cinedor 1 (MovieBox) files go after the others of the same quality:
       // their host often sends the video to play in the browser instead of saving it.
       const s1 = (f) => (f.src === "s1" ? 1 : 0);
+      const bnFirst = (f) => (it.dub && /bangla/i.test(f.lang || "") ? 0 : 1);
       // Every quality, best first. "Auto" is a stream for the player, not a file.
       const fl = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()) && (!f.src || f.own || srvOn(f.src)))
-        .sort((a, b) => qNum(b.quality) - qNum(a.quality) || s1(a) - s1(b) || (b.size ? 1 : 0) - (a.size ? 1 : 0));
+        .sort((a, b) => qNum(b.quality) - qNum(a.quality) || bnFirst(a) - bnFirst(b) || s1(a) - s1(b) || (b.size ? 1 : 0) - (a.size ? 1 : 0));
       const head = ep ? '<p class="note" style="margin:0 0 10px">Episode ' + String(ep).padStart(2, "0") + (se > 1 ? " · Season " + se : "") + "</p>" : "";
       box.innerHTML = fl.length
-        ? head + '<div class="files">' + fl.map((f, n) => '<button class="file" type="button" data-f="' + n + '" style="width:100%;text-align:left;cursor:pointer;font:inherit;color:inherit"><div><b>' + esc(f.quality) + "</b><br><span>" + esc(sub(f) || "MP4") + '</span></div><span style="margin-left:auto;color:var(--red,#e50914)">' + icon.down + "</span></button>").join("") + "</div>"
+        ? head + '<div class="files">' + fl.map((f, n) => '<button class="file" type="button" data-f="' + n + '" style="width:100%;text-align:left;cursor:pointer;font:inherit;color:inherit"><div><b>' + esc(f.quality) + "</b>" + (f.lang ? ' <i class="f-lang' + (/bangla/i.test(f.lang) ? " bn" : "") + '">' + esc(f.lang) + "</i>" : "") + "<br><span>" + esc(sub(f) || "MP4") + '</span></div><span style="margin-left:auto;color:var(--red,#e50914)">' + icon.down + "</span></button>").join("") + "</div>"
         : '<p class="note">' + (isSeries ? "Every episode is on the download page." : "The files are on the download page.") + "</p>" +
           '<div class="actions" style="margin-top:14px"><button class="btn primary" type="button" id="dlPage">' + icon.down + " Open the download page</button></div>";
       box.querySelectorAll("[data-f]").forEach((b) => {

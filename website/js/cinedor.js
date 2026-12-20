@@ -27,7 +27,18 @@ async function call(path, init = {}, ms = 25000) {
 // Everything about a title: its episodes, the qualities it has and if it plays or downloads.
 // The answer never holds a real video address (the API seals them for website keys).
 const known = new Map();
-const fileOf = (f, i) => ({ i, quality: f.quality || "HD", rawQuality: f.quality || "", size: f.size || "", src: f.src || "", format: f.format || "", mkv: !!f.mkv || /mkv/i.test(f.format || "") });
+// The audio of one file, in plain words: "Bangla Dubbed", "Hindi", "Dual Audio"…
+export function audioOf(f) {
+  let l = String((f && f.language) || "").trim();
+  if (!l || /^(unknown|n\/a|-)$/i.test(l)) return "";
+  l = l.replace(/\bbengali\b/i, "Bangla").replace(/\s+/g, " ");
+  if (/dual|multi/i.test(l)) return /multi/i.test(l) ? "Multi Audio" : "Dual Audio";
+  const dub = (f && f.dub) || /dub/i.test(l);
+  l = l.replace(/\b(org(inal)?|dubbed|dub|audio)\b/gi, "").replace(/\s+/g, " ").trim();
+  l = l.charAt(0).toUpperCase() + l.slice(1);
+  return l ? l + (dub ? " Dubbed" : "") : "";
+}
+const fileOf = (f, i) => ({ i, quality: f.quality || "HD", rawQuality: f.quality || "", size: f.size || "", src: f.src || "", format: f.format || "", mkv: !!f.mkv || /mkv/i.test(f.format || ""), lang: audioOf(f) });
 export function resolveTitle(it) {
   const k = it.src + ":" + (it.path || it.id);
   if (known.has(k)) return known.get(k);

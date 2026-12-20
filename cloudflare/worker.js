@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.5.5";
+const VERSION = "3.5.6";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -4100,6 +4100,9 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;backgr
 #qchip[hidden]{display:none}
 #dl{display:grid;place-items:center;width:40px;height:40px;border-radius:10px;color:#fff;text-decoration:none}
 #dl[hidden]{display:none}
+video::-internal-media-controls-overlay-cast-button{display:none!important}
+video::-webkit-media-controls-overlay-cast-button{display:none!important}
+video::-webkit-media-controls{display:none!important}
 #wrap.site #dl,#wrap.site #set,#wrap.site #qchip{display:none!important}
 #dl:hover{background:rgba(255,255,255,.1)}
 /* hide */
@@ -4147,7 +4150,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;backgr
 @media (max-height:260px){#mid .cbtn:not(#big){display:none}#top{padding-bottom:16px}}
 </style></head><body>
 <div id="wrap" class="wait">
-  <video id="v" playsinline webkit-playsinline preload="auto"></video>
+  <video id="v" playsinline webkit-playsinline preload="auto" disableremoteplayback x-webkit-airplay="deny" controlslist="nodownload noremoteplayback"></video>
   <div id="ripL" class="rip"><svg viewBox="0 0 24 24"><path d="M11 18V6l-8.5 6 8.5 6zm.5-6 8.5 6V6l-8.5 6z"/></svg><span>-10s</span></div>
   <div id="ripR" class="rip"><svg viewBox="0 0 24 24"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg><span>+10s</span></div>
   <div id="spin"></div>
@@ -4190,6 +4193,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;backgr
   var proxyMode = CFG.proxyMode || 'auto';
   // ui=site: the website shows Settings and Quality under the player, and has its own Download button
   var SITE = p.get('ui') === 'site';
+  try { v.disableRemotePlayback = true; } catch (e) {}
   if(SITE){ wrap.classList.add('site'); }
   var streams = [], cur = null, hls = null, triedProxy = false;
   var ICON = {
@@ -4381,6 +4385,11 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;backgr
     }
     lastTap = now;
     clearTimeout(tapT);
+    // a tap on the middle button counts even while it fades in or out (it lets taps through then)
+    var bb = $('big').getBoundingClientRect(), pad = 10;
+    if(bb.width > 0 && e.clientX > bb.left - pad && e.clientX < bb.right + pad && e.clientY > bb.top - pad && e.clientY < bb.bottom + pad){
+      clearTimeout(tapT); lastTap = 0; toggle(); poke(); return;
+    }
     tapT = setTimeout(function(){
       if(touch){ if(v.paused || v.ended){ toggle(); poke(); } else if(wasHidden) poke(); else { clearTimeout(hideT); wrap.classList.add('hide'); } }
       else { toggle(); }
