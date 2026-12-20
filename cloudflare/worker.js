@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.5.7";
+const VERSION = "3.5.8";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -203,7 +203,7 @@ async function serve(request, url, route, ctx) {
 
     const isLockRoute = route === "/u/resolve" || route === "/u/episode";
     const ttl = TTL[route] || (isLockRoute ? 300 : 0);
-    const cacheKey = new Request("https://cache.cinedor-api/v" + (SET.ver || "0") + route + "?" + sortedQuery(url), { method: "GET" });
+    const cacheKey = isLockRoute ? resolveCacheKey(route, url.searchParams) : new Request("https://cache.cinedor-api/v" + (SET.ver || "0") + route + "?" + sortedQuery(url), { method: "GET" });
     const fresh = url.searchParams.get("fresh") === "1";
     let body = null;
     if (ttl && !fresh) {
@@ -4032,6 +4032,31 @@ async function handleStreamProxy(request, url, cors) {
 
 // The player page resolves the video on the server and puts the (signed) streams into the page,
 // so it works while "Key required" is on and no API key ever reaches the browser.
+// One cache key for a title, whether the website asked (/u/resolve) or the player page did (/watch):
+// only what picks the title counts, so the player opens at once after the title page found it.
+function resolveCacheKey(route, sp) {
+  const keys = route === "/u/episode" ? ["src", "id", "name", "se", "ep"] : ["src", "id", "name", "year", "kind", "se", "ep"];
+  const q = keys.filter((k) => sp.get(k)).map((k) => k + "=" + enc(sp.get(k))).join("&");
+  return new Request("https://cache.cinedor-api/v" + (SET.ver || "0") + route + "?" + q, { method: "GET" });
+}
+async function cachedResolve(route, sp, ctx) {
+  const key = resolveCacheKey(route, sp);
+  try {
+    const hit = await caches.default.match(key);
+    if (hit) {
+      const text = await hit.text();
+      if (text && !hasStaleSignedUrl(text)) return JSON.parse(text);
+    }
+  } catch (e) {}
+  const body = await ROUTES[route](sp, ctx);
+  if (body && body.ok !== false) {
+    const keep = new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300, stale-while-revalidate=1800" } });
+    const put = caches.default.put(key, keep).catch(() => {});
+    if (ctx && ctx.waitUntil) ctx.waitUntil(put);
+  }
+  return body;
+}
+
 async function preloadWatchData(url, ctx, request) {
   const p = url.searchParams;
   const src = String(p.get("src") || "").trim().toLowerCase();
@@ -4041,7 +4066,7 @@ async function preloadWatchData(url, ctx, request) {
     await loadSettings();
     const se = Number(p.get("se") || 0), ep = Number(p.get("ep") || 0);
     const isEp = se > 0 && ep > 0;
-    let body = isEp ? await ROUTES["/u/episode"](p, ctx) : await ROUTES["/u/resolve"](p, ctx);
+    let body = await cachedResolve(isEp ? "/u/episode" : "/u/resolve", p, ctx);
     if (!body || !body.ok) return { ok: false, error: (body && body.error) || "Could not find this video." };
     body = await siteFilterStreams(body, src, id, se, ep).catch(() => body);
     const locked = await applyWorkerPlayerLock(body, url.origin, isEp ? p : null, viewerIpk(request));
