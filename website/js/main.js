@@ -1416,15 +1416,6 @@ document.getElementById("themeBtn").onclick = () => {
 
 addEventListener("hashchange", router);
 // With a saved config the page opens at once; the fresh config is read in the background.
-const hadConfig = !!store.get("cd_cfg", null);
-const wasDown = !!(cfg.raw.maintenance && cfg.raw.maintenance.enabled);
-const ready = loadConfig();
-if (hadConfig) router();
-ready.then(() => {
-  startSite();
-  const down = !!(cfg.raw.maintenance && cfg.raw.maintenance.enabled);
-  if (!hadConfig || down !== wasDown) router();
-});
 
 // ---------- downloads with a Cinedor name ----------
 // sw.js names the file while it comes straight from its host. Without it, the host's own link is used.
@@ -1611,3 +1602,15 @@ view.addEventListener("pointerdown", (e) => {
   const it = known.get(src + ":" + path);
   if (it) resolveTitle(it).catch(() => {});
 }, { passive: true });
+
+// ---------- start ----------
+// Last in the file: a return visit draws the page at once, and every list above must exist by then.
+const hadConfig = !!store.get("cd_cfg", null);
+const wasDown = !!(cfg.raw.maintenance && cfg.raw.maintenance.enabled);
+const ready = loadConfig();
+if (hadConfig) router();
+ready.then(() => {
+  startSite();
+  const down = !!(cfg.raw.maintenance && cfg.raw.maintenance.enabled);
+  if (!hadConfig || down !== wasDown) router();
+});
