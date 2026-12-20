@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.4.3";
+const VERSION = "3.5.0";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -129,6 +129,10 @@ async function serve(request, url, route, ctx) {
   if (route === "/site/config" && request.method === "GET") {
     return out(json(siteConfigNow(), 200, { ...cors0, "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=60" }));
   }
+  // View counts and "added" dates shown under every poster.
+  if (route === "/site/stats" && request.method === "GET") {
+    return out(json(await siteStatsPublic(), 200, { ...cors0, "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=60" }));
+  }
   if (route === "/site/titles" && request.method === "GET") {
     return out(json(await siteTitlesPublic(), 200, { ...cors0, "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=60" }));
   }
@@ -172,6 +176,12 @@ async function serve(request, url, route, ctx) {
       if (!(who.origins && who.origins.length)) return out(json({ ok: false, error: "Website keys only" }, 403, cors), who);
       if (!rateOk(ip + "|seen", 30)) return out(json({ ok: false, error: "Too many requests" }, 429, cors), who);
       return out(json(await siteSeen(request, who), 200, { ...cors, "Cache-Control": "no-store" }), who);
+    }
+    // One view when a visitor opens a title page on the website (once per title per visitor every 6 hours).
+    if (route === "/site/view" && request.method === "POST") {
+      if (!(who.origins && who.origins.length)) return out(json({ ok: false, error: "Website keys only" }, 403, cors), who);
+      if (!rateOk(ip + "|view", 20)) return out(json({ ok: false, error: "Too many requests" }, 429, cors), who);
+      return out(json(await siteView(request, ip), 200, { ...cors, "Cache-Control": "no-store" }), who);
     }
     if (request.method !== "GET") return out(json({ ok: false, error: "Only GET" }, 405, cors));
 
@@ -3193,6 +3203,8 @@ async function siteTitlesSchema() {
     DB.prepare("CREATE TABLE IF NOT EXISTS site_titles (k TEXT PRIMARY KEY, nk TEXT NOT NULL DEFAULT '', src TEXT NOT NULL, item TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', pinned INTEGER NOT NULL DEFAULT 0, trending INTEGER NOT NULL DEFAULT 0, edits TEXT NOT NULL DEFAULT '', q TEXT NOT NULL DEFAULT '', seen_at INTEGER NOT NULL, added_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)"),
     DB.prepare("CREATE INDEX IF NOT EXISTS site_titles_status ON site_titles (status, seen_at)"),
     DB.prepare("CREATE INDEX IF NOT EXISTS site_titles_nk ON site_titles (nk)"),
+    DB.prepare("CREATE TABLE IF NOT EXISTS site_views (nk TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, first_at INTEGER NOT NULL DEFAULT 0, last_at INTEGER NOT NULL DEFAULT 0)"),
+    DB.prepare("CREATE INDEX IF NOT EXISTS site_views_n ON site_views (n)"),
   ]);
   siteTitlesReady = true;
 }
@@ -3264,6 +3276,41 @@ async function siteSeen(request, who) {
   await DB.batch(items.map((it) => DB.prepare("INSERT OR IGNORE INTO site_titles (k, nk, src, item, status, seen_at) VALUES (?, ?, ?, ?, 'pending', ?)")
     .bind(it.src + ":" + it.path, it.nk || siteNameKey(it.name || it.title), it.src, JSON.stringify({ ...it, nk: undefined }), now)));
   return { ok: true, added: items.length };
+}
+
+// ---------- Views and "added" dates under the posters ----------
+const viewSeen = new Map();
+async function siteView(request, ip) {
+  if (!DB) return { ok: false, error: "No database" };
+  let body = {};
+  try { body = await request.json(); } catch (e) {}
+  const nk = String(body.nk || "").toLowerCase().replace(/[^a-z0-9\u0980-\u09ff ]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+  if (nk.length < 2) return { ok: false, error: "No title" };
+  const now = Date.now(), dk = ip + "|" + nk;
+  if (now - (viewSeen.get(dk) || 0) < 6 * 3600000) return { ok: true, counted: false };
+  viewSeen.set(dk, now);
+  if (viewSeen.size > 50000) viewSeen.clear();
+  await siteTitlesSchema();
+  await DB.prepare("INSERT INTO site_views (nk, n, first_at, last_at) VALUES (?, 1, ?, ?) ON CONFLICT (nk) DO UPDATE SET n = n + 1, last_at = excluded.last_at").bind(nk, now, now).run();
+  return { ok: true, counted: true };
+}
+let siteStatsCache = { at: 0, body: null };
+async function siteStatsPublic() {
+  if (siteStatsCache.body && Date.now() - siteStatsCache.at < 60000) return siteStatsCache.body;
+  const views = {}, seen = {};
+  if (DB) {
+    await siteTitlesSchema();
+    const [v, d] = await Promise.all([
+      DB.prepare("SELECT nk, n FROM site_views WHERE n > 0 ORDER BY n DESC LIMIT 8000").all().catch(() => ({ results: [] })),
+      // The first time the website showed a title (any server): newest 8000.
+      DB.prepare("SELECT nk, MIN(seen_at) AS at FROM site_titles WHERE nk != '' AND status != 'deleted' GROUP BY nk ORDER BY at DESC LIMIT 8000").all().catch(() => ({ results: [] })),
+    ]);
+    for (const r of v.results || []) views[r.nk] = r.n;
+    for (const r of d.results || []) if (r.at > 0) seen[r.nk] = r.at;
+  }
+  const body = { ok: true, views, seen };
+  siteStatsCache = { at: Date.now(), body };
+  return body;
 }
 
 // GET /site/titles: everything the website needs to show, hide, edit, pin and mark Trending.

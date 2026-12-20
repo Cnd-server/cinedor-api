@@ -104,6 +104,11 @@ export async function episodeFiles(it, se, ep) {
 }
 
 // New titles this website showed: they wait in Website Admin → Posters until the owner adds them.
+/** One view of a title page (the API counts it once per visitor every 6 hours). */
+export function postView(nk) {
+  if (!KEY || !nk) return;
+  call("/site/view", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nk }), keepalive: true }, 15000).catch(() => {});
+}
 export function postSeen(items) {
   if (!KEY || !items.length) return;
   call("/site/seen", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }) }, 15000).catch(() => {});

@@ -77,6 +77,16 @@ const posterImg = (src, w, cls = "") => {
 
 // Poster card: pin, quality, rating, the Admin's caption, language and type on the poster;
 // views and "added" time under it (filled in by fillStats). The Admin app can turn each part off.
+// The yellow note on a poster when the Admin wrote none: what the file is, from its name.
+function autoCap(it) {
+  const t = String(it.title || "");
+  const L = (x) => (x ? langBn(x) + " " : "");
+  if (/\bmulti\s*audio\b/i.test(t)) return "Multi Audio";
+  if (/\bdual\s*audio\b/i.test(t)) return "Dual Audio" + (/\besubs?\b/i.test(t) ? " · ESub" : "");
+  if (it.dub || /\bdubbed\b/i.test(t)) return (L(it.lang) + (/\borg\b/i.test(t) ? "ORG Dubbed" : "Dubbed")).trim();
+  if (/\besubs?\b/i.test(t)) return "ESub";
+  return "";
+}
 function card(it, extra = "") {
   if (it && it.src && !srvOn(it.src)) return "";
   // Every title shown goes to Website Admin → Posters once (new ones wait there).
@@ -85,7 +95,7 @@ function card(it, extra = "") {
   it = siteShow(it);
   if (!it) return "";
   const pin = (webOpt("pinBadge") ? pinOf(it) : null) || (it._pin ? {} : null);
-  const cap = webOpt("caption") ? ((pinOf(it) || {}).caption || it.caption || "") : "";
+  const cap = webOpt("caption") ? ((pinOf(it) || {}).caption || it.caption || autoCap(it)) : "";
   const q = webOpt("quality") ? qualityTag(it.title) : "";
   const realRating = it.src !== "rt" && it.rating && Number(it.rating) > 0;
   const rate = webOpt("rating") && realRating ? '<span class="b-rate">' + icon.star + esc(Number(it.rating).toFixed(1)) + "</span>" : "";
@@ -737,6 +747,7 @@ async function titlePage(src, path) {
   if (token !== route.token) return;
   if (it) it = siteShow(it);
   if (!it) { view.innerHTML = '<div class="empty"><b>This title was not found</b>It may have been removed. <a style="color:var(--accent)" href="#/search?q=">Search</a></div>'; return; }
+  countView(it); // opening a title page is one view (once per visitor every 6 hours)
   const poster = it.poster || (d && d.poster) || "";
   // The site's own text is often only "Download … in HEVC 1080p…": that is not a story.
   const siteText = (d && d.synopsis) || "";

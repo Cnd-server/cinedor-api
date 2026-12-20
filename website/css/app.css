@@ -1317,3 +1317,25 @@ body.sub main { padding-top: 10px !important; }
 .dl-only-note > svg { width: 22px; height: 22px; flex: none; color: #2563eb; stroke: currentColor; fill: none; stroke-width: 2.2; margin-top: 2px; }
 .dl-only-note b { display: block; font-size: 15px; }
 .dl-only-note span { display: block; font-size: 13.5px; color: var(--text2, #555); margin-top: 2px; }
+
+/* Poster tiles: framed card, notes on the picture, views and date then the name under it. */
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 18px; padding: 6px 6px 10px; box-shadow: var(--shadow); transition: transform 0.18s ease, box-shadow 0.2s ease, border-color 0.2s ease; }
+:root[data-theme="dark"] .card { background: linear-gradient(180deg, #151922, #10131a); border-color: rgba(61, 139, 253, 0.16); }
+.card:hover, .card:focus-visible { border-color: rgba(61, 139, 253, 0.55); box-shadow: 0 14px 34px rgba(47, 111, 237, 0.22); }
+.card .pic { border-radius: 13px; }
+.card .stat, .card .name { justify-content: center; text-align: center; }
+.card .stat { margin: 9px 2px 0; }
+.card .stat .v { color: #0ea5c6; }
+:root[data-theme="dark"] .card .stat .v { color: #38d0f0; }
+.card .name { margin: 4px 4px 0; }
+/* Coloured badges, as on the big movie sites: pin purple, quality red, language teal, dub red. */
+.card .pic span.b-pin.b-pin { background: linear-gradient(135deg, #8b5cf6, #d946ef) !important; border-color: rgba(255, 255, 255, 0.35) !important; }
+.card .pic span.b-q.b-q { background: linear-gradient(180deg, #ff3b45, #c8101b) !important; border-color: rgba(255, 255, 255, 0.35) !important; }
+.card .pic span.b-lang.b-lang { background: linear-gradient(180deg, #0e8fb0, #0b6f8a) !important; border-color: rgba(255, 255, 255, 0.3) !important; }
+.card .pic span.b-lang.dub.dub { background: linear-gradient(180deg, #ff3b45, #b90d17) !important; }
+.card .pic span.b-kind.b-kind { background: rgba(14, 16, 24, 0.85) !important; }
+.card .pic span.b-rate.b-rate { background: rgba(10, 10, 16, 0.8) !important; color: #ffd35a !important; }
+.card .b-cap { box-shadow: 0 4px 14px rgba(245, 179, 1, 0.35) !important; }
+.card .b-left { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
+.strip .card { padding: 5px 5px 8px; border-radius: 16px; }
+.strip .card .pic { border-radius: 12px; }

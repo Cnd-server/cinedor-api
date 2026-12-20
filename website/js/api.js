@@ -6,7 +6,7 @@ const DEFAULT_S2 = "https://cinedor-server2.khanbhai19u.workers.dev";
 const DEFAULT_S4 = "https://serverofficial3.cinedor.workers.dev";
 // A test page may point the site at other workers before it loads.
 const OVERRIDE = (typeof window !== "undefined" && window.CINEDOR_OVERRIDES) || {};
-import { apiList, apiSearch, API, postSeen } from "./cinedor.js";
+import { apiList, apiSearch, API, postSeen, postView } from "./cinedor.js";
 
 export const enc = encodeURIComponent;
 
@@ -278,7 +278,15 @@ let statsP = null;
 export function webStats() {
   if (!statsP) {
     const base = statsBase();
-    statsP = !base ? Promise.resolve({ views: {}, seen: {} }) : cached("webstats", 5, () => getJson(base + "/web/stats", 8000)).then((j) => j || { views: {}, seen: {} });
+    // Views and dates from the Cinedor API, added to the old Admin worker's if it still answers.
+    const mine = cached("sitestats", 2, () => getJson(API + "/site/stats", 8000)).then((j) => (j && j.ok ? j : { views: {}, seen: {} })).catch(() => ({ views: {}, seen: {} }));
+    const old = !base ? Promise.resolve({ views: {}, seen: {} }) : cached("webstats", 5, () => getJson(base + "/web/stats", 8000)).then((j) => j || { views: {}, seen: {} }).catch(() => ({ views: {}, seen: {} }));
+    statsP = Promise.all([mine, old]).then(([a, b]) => {
+      const views = { ...(b.views || {}) }, seen = { ...(b.seen || {}) };
+      for (const [k, n] of Object.entries(a.views || {})) views[k] = (views[k] || 0) + n;
+      for (const [k, t] of Object.entries(a.seen || {})) if (!seen[k] || t < seen[k]) seen[k] = t;
+      return { views, seen };
+    });
     setTimeout(() => { statsP = null; }, 5 * 60000);
   }
   return statsP;
@@ -287,10 +295,11 @@ export function webStats() {
 export function countView(it) {
   const base = statsBase();
   const k = viewKey(it);
-  if (!base || !k) return;
+  if (!k) return;
   const day = "cd_v:" + k;
   try { if (Date.now() - Number(localStorage.getItem(day) || 0) < 6 * 3600000) return; localStorage.setItem(day, String(Date.now())); } catch (e) {}
-  fetch(base + "/web/view", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ k, name: it.name || "" }), keepalive: true }).catch(() => {});
+  postView(k);
+  if (base) fetch(base + "/web/view", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ k, name: it.name || "" }), keepalive: true }).catch(() => {});
 }
 /** Tells the worker which titles are on the first page of new uploads, so each gets an "added" date. */
 export function reportSeen(items) {
