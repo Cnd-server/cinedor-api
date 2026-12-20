@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.5.4";
+const VERSION = "3.5.5";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -4100,6 +4100,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;backgr
 #qchip[hidden]{display:none}
 #dl{display:grid;place-items:center;width:40px;height:40px;border-radius:10px;color:#fff;text-decoration:none}
 #dl[hidden]{display:none}
+#wrap.site #dl,#wrap.site #set,#wrap.site #qchip{display:none!important}
 #dl:hover{background:rgba(255,255,255,.1)}
 /* hide */
 #wrap.hide #top,#wrap.hide #mid,#wrap.hide #bot{opacity:0;pointer-events:none}
@@ -4187,6 +4188,9 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;backgr
   var p = new URLSearchParams(location.search);
   var wrap = $('wrap'), v = $('v'), msg = $('msg'), msgT = $('msgT'), titleEl = $('title'), dl = $('dl'), sheet = $('sheet'), qchip = $('qchip');
   var proxyMode = CFG.proxyMode || 'auto';
+  // ui=site: the website shows Settings and Quality under the player, and has its own Download button
+  var SITE = p.get('ui') === 'site';
+  if(SITE){ wrap.classList.add('site'); }
   var streams = [], cur = null, hls = null, triedProxy = false;
   var ICON = {
     play: '<path d="M8 5v14l11-7z"/>',
@@ -4283,7 +4287,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;backgr
     } else { v.src = u; v.load(); }
     if(st.type === 'mp4' && CFG.allowDl){
       dl.href = already ? (st.url.indexOf('dl=1') >= 0 ? st.url : st.url + '&dl=1') : ('/stream?url=' + encodeURIComponent(st.url) + '&src=' + encodeURIComponent(st.src || '') + '&dl=1');
-      dl.hidden = false;
+      dl.hidden = SITE;
     } else dl.hidden = true;
     drawChip();
   }
@@ -4349,14 +4353,15 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;backgr
   // auto-hide
   var hideT = 0;
   function poke(){ wrap.classList.remove('hide'); clearTimeout(hideT); hideT = setTimeout(function(){ if(!v.paused && !dragging && sheet.classList.contains('off')) wrap.classList.add('hide'); }, 3000); }
-  wrap.addEventListener('mousemove', poke);
+  // only a real mouse wakes the controls by moving; a phone sends a fake mouse move after each tap
+  wrap.addEventListener('pointermove', function(e){ if(e.pointerType === 'mouse') poke(); });
 
   // taps: one tap shows or hides the controls (phone) or plays/pauses (mouse); a double tap on a side skips 10 s; holding plays at 2×
-  var lastTap = 0, tapT = 0, holdT = 0, holding = false, oldRate = 1, downX = 0, downY = 0, moved = false;
-  function onLayer(e){ var t = e.target; return t === v || t === wrap || t.classList.contains('rip'); }
+  var lastTap = 0, tapT = 0, holdT = 0, holding = false, wasHidden = false, oldRate = 1, downX = 0, downY = 0, moved = false;
+  function onLayer(e){ var t = e.target; if(!t || !t.closest) return false; if(t.closest('button,a,input,#seek,#sheet,#note,#msg,#vol')) return false; return wrap.contains(t); }
   wrap.addEventListener('pointerdown', function(e){
     if(!onLayer(e)) return;
-    downX = e.clientX; downY = e.clientY; moved = false;
+    downX = e.clientX; downY = e.clientY; moved = false; wasHidden = wrap.classList.contains('hide');
     clearTimeout(holdT);
     holdT = setTimeout(function(){ if(v.paused || moved) return; holding = true; oldRate = v.playbackRate; v.playbackRate = 2; $('fast').style.display = 'block'; }, 550);
   });
@@ -4377,7 +4382,7 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;backgr
     lastTap = now;
     clearTimeout(tapT);
     tapT = setTimeout(function(){
-      if(touch){ if(wrap.classList.contains('hide')) poke(); else if(!v.paused) wrap.classList.add('hide'); else poke(); }
+      if(touch){ if(v.paused || v.ended){ toggle(); poke(); } else if(wasHidden) poke(); else { clearTimeout(hideT); wrap.classList.add('hide'); } }
       else { toggle(); }
     }, touch ? 260 : 200);
   });
@@ -4431,7 +4436,16 @@ video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;backgr
     qchip.hidden = !(streams.length > 1 || levelList().length) || !name;
     qchip.textContent = name;
     if(!sheet.classList.contains('off')) drawSheet(sheet._page);
+    tell();
   }
+  function tell(){ if(!SITE || window.parent === window) return; try { window.parent.postMessage({ cdp: 'state', q: qName(), hasQ: streams.length > 1 || levelList().length > 0, rate: v.playbackRate, subs: textList().length, audio: audioList().length }, '*'); } catch (e) {} }
+  v.addEventListener('ratechange', tell);
+  window.addEventListener('message', function(e){
+    if(e.source !== window.parent) return;
+    var d = e.data || {}; if(typeof d !== 'object' || !d.cdp) return;
+    if(d.cdp === 'open'){ var pg = ['main','quality','speed','audio','subs'].indexOf(d.page) >= 0 ? d.page : 'main'; if(!sheet.classList.contains('off') && sheet._page === pg) closeSheet(); else openSheet(pg); }
+    else if(d.cdp === 'hello') tell();
+  });
   function item(label, value, fn, on){ var b = document.createElement('button'); b.className = 'it' + (on ? ' on' : ''); b.innerHTML = (on != null ? '<span class="ck">' + svg('check') + '</span>' : '') + '<span></span>' + (value != null ? '<span class="v"></span>' : ''); b.children[on != null ? 1 : 0].textContent = label; if(value != null){ var vv = b.querySelector('.v'); vv.textContent = value; vv.insertAdjacentHTML('beforeend', svg('chev')); } b.onclick = function(e){ e.stopPropagation(); fn(); }; return b; }
   function head(t){ var h = document.createElement('div'); h.className = 'hd'; h.innerHTML = '<button aria-label="Back">' + svg('back') + '</button><span></span>'; h.lastChild.textContent = t; h.firstChild.onclick = function(e){ e.stopPropagation(); drawSheet('main'); }; return h; }
   function sub(t){ var d = document.createElement('div'); d.className = 'sub'; d.textContent = t; return d; }

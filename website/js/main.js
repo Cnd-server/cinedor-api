@@ -3,7 +3,7 @@
 import {
   cfg, loadConfig, sectionOn, store, enc, merge, s2Home, s2List, s2Search, s2Detail, s2Qualities, mkvOnly, dubsOnS2, vixFor, vixUrl,
   s4List, s4Detail, findOnS2, findOnS3, isAdultTitle, searchAll, s1Home, s1Detail, s3List, s3Detail, channels, cleanName, yearOf, langOf, isDub, storyEdit,
-  site, srvOn, rowOn, partOn, siteMode, siteShow, siteLive, sitePinned, siteTrending, siteFiles, tellNew, s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, canon, canonNow, siteEntry, infoFor, ratingFor, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
+  site, srvOn, rowOn, partOn, siteMode, siteShow, siteLive, sitePinned, siteTrending, siteFiles, tellNew, s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, canon, canonNow, siteEntry, infoFor, ratingFor, keepRating, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
 } from "./api.js";
 import { play, qNum, closePlayer, preparePlayer, showFail, setDubs } from "./player.js";
 import { resolveTitle, playerUrl, downloadPage, downloadFile, episodeFiles } from "./cinedor.js";
@@ -37,6 +37,10 @@ const icon = {
   globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/></svg>',
   bolt: '<svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>',
   list: '<svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg>',
+  gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
+  hd: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9v6M11 9v6M7 12h4M14 9h2a3 3 0 0 1 0 6h-2z"/></svg>',
+  speed: '<svg viewBox="0 0 24 24"><path d="M12 20a8 8 0 1 1 8-8M12 12l4-4"/><circle cx="12" cy="12" r="1.5"/></svg>',
+  cc: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10.5 10.2a2.5 2.5 0 1 0 0 3.6M17 10.2a2.5 2.5 0 1 0 0 3.6"/></svg>',
 };
 let toastTimer = 0;
 function toast(t) {
@@ -199,6 +203,9 @@ function fixCanon() {
       const img = a.querySelector(".pic img");
       if (c.poster && img && img.dataset.o !== c.poster) { img.dataset.o = c.poster; img.src = thumb(c.poster, 360); }
       else if (c.poster && !img) { const pic = a.querySelector(".pic .ph"); if (pic) pic.insertAdjacentHTML("afterend", posterImg(c.poster, 360)); }
+      // Another server's copy of this title has a rating: the poster shows it too.
+      const left = a.querySelector(".b-left");
+      if (c.rating && Number(c.rating) > 0 && webOpt("rating") && left && !left.querySelector(".b-rate")) left.insertAdjacentHTML("beforeend", '<span class="b-rate">' + icon.star + esc(Number(c.rating).toFixed(1)) + "</span>");
     });
   }, 300);
 }
@@ -856,6 +863,7 @@ async function titlePage(src, path) {
   infoFor(it).then((m) => {
     if (!m || token !== route.token) return;
     const meta = document.querySelector(".detail .meta");
+    if (Number(m.item.rating) > 0) keepRating(it, m.item.rating);
     if (meta && !(it.rating && Number(it.rating) > 0) && Number(m.item.rating) > 0) meta.insertAdjacentHTML("afterbegin", '<span class="tag imdb">' + icon.star + "IMDb " + esc(Number(m.item.rating).toFixed(1)) + "</span>");
     if (meta && m.genre) meta.insertAdjacentHTML("beforeend", m.genre.split(",").slice(0, 3).map((g) => '<span class="tag">' + esc(g.trim()) + "</span>").join(""));
     if (meta && m.country && !(d && d.country)) meta.insertAdjacentHTML("beforeend", '<span class="tag">' + esc(m.country) + "</span>");
@@ -1001,8 +1009,31 @@ async function titlePage(src, path) {
     watch.innerHTML = '<div class="embed-box"><div class="embed-bar"><b>' + esc(title) + '</b><button class="p-ic" type="button" id="embedClose" aria-label="Close">' +
       '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>' +
       '<div class="embed"><iframe src="' + esc(playerUrl(it, isSeries ? se : 0, isSeries ? ep : 0)) + '" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin" title="' + esc(title) + '"></iframe></div>' +
-      (isSeries ? '<div class="srv">' + (prevNext(se, ep, -1) ? '<button class="chip" type="button" id="epPrev">‹ Previous</button>' : "") + (prevNext(se, ep, 1) ? '<button class="chip" type="button" id="epNext">Next episode ›</button>' : "") + "</div>" : "") + "</div>";
+      '<div class="srv p-tools">' +
+      (isSeries && prevNext(se, ep, -1) ? '<button class="chip" type="button" id="epPrev">‹ Previous</button>' : "") +
+      (isSeries && prevNext(se, ep, 1) ? '<button class="chip" type="button" id="epNext">Next episode ›</button>' : "") +
+      '<span class="p-sp"></span>' +
+      '<button class="chip p-t" type="button" data-pg="quality" id="ptQ" hidden>' + icon.hd + '<b id="ptQv">Quality</b></button>' +
+      '<button class="chip p-t" type="button" data-pg="subs" id="ptS" hidden>' + icon.cc + '<b>Subtitles</b></button>' +
+      '<button class="chip p-t" type="button" data-pg="speed" id="ptR">' + icon.speed + '<b id="ptRv">1×</b></button>' +
+      '<button class="chip p-t" type="button" data-pg="main" aria-label="Settings">' + icon.gear + '<b>Settings</b></button>' +
+      "</div></div>";
     document.getElementById("embedClose").onclick = () => { watch.hidden = true; watch.innerHTML = '<div id="inlineSlot"></div>'; };
+    // The buttons under the player open the player's own menus (quality, speed, subtitles, settings).
+    const frame = watch.querySelector(".embed iframe");
+    const toPlayer = (m) => { try { frame.contentWindow.postMessage(m, "*"); } catch (e) {} };
+    watch.querySelectorAll(".p-t").forEach((b) => { b.onclick = () => toPlayer({ cdp: "open", page: b.dataset.pg }); });
+    frame.addEventListener("load", () => { toPlayer({ cdp: "hello" }); setTimeout(() => toPlayer({ cdp: "hello" }), 1500); });
+    if (window._cdpMsg) window.removeEventListener("message", window._cdpMsg);
+    window._cdpMsg = (e) => {
+      const d = e.data;
+      if (!d || d.cdp !== "state" || !frame.isConnected || e.source !== frame.contentWindow) return;
+      const q = document.getElementById("ptQ"), qv = document.getElementById("ptQv"), s = document.getElementById("ptS"), rv = document.getElementById("ptRv");
+      if (q) { q.hidden = !d.hasQ; if (qv) qv.textContent = d.q || "Quality"; }
+      if (s) s.hidden = !(d.subs > 0);
+      if (rv) rv.textContent = (d.rate || 1) === 1 ? "1×" : d.rate + "×";
+    };
+    window.addEventListener("message", window._cdpMsg);
     const go = (dir) => () => { const n = prevNext(state.se, state.ep, dir); if (n) { state.se = n.season || 1; state.ep = n.episode; drawEps(); start(); } };
     const pv = document.getElementById("epPrev"), nx = document.getElementById("epNext");
     if (pv) pv.onclick = go(-1);

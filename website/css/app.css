@@ -1402,3 +1402,12 @@ body.sub main { padding-top: 10px !important; }
 .loading-btn .spin { border-color: rgba(255, 255, 255, 0.35); border-top-color: #fff; }
 /* Flags: no outline from the icon style (their own lines, like India's wheel, keep their colour). */
 .ex-btn svg.flag { stroke: none; stroke-width: 1; }
+
+/* Player tools row under the video: episodes on the left, quality / speed / settings on the right */
+.embed-box .srv.p-tools { flex-wrap: nowrap; overflow-x: auto; align-items: center; }
+.p-tools .p-sp { flex: 1 1 auto; min-width: 4px; }
+.p-tools .p-t { display: inline-flex; align-items: center; gap: 6px; }
+.p-tools .p-t[hidden] { display: none; }
+.p-tools .p-t svg { width: 17px; height: 17px; flex: none; }
+.p-tools .p-t b { font-weight: 700; font-size: 12.5px; }
+@media (max-width: 520px) { .p-tools .p-t[data-pg="main"] b { display: none; } }

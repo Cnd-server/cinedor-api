@@ -57,7 +57,7 @@ export function resolveTitle(it) {
 export function playerUrl(it, se, ep) {
   return API + "/watch?src=" + enc(it.src) + "&id=" + enc(it.path || it.id) + "&name=" + enc(it.title || it.name || "") +
     "&year=" + enc(it.year || "") + "&kind=" + enc(it.kind === "movie" ? "movie" : "series") +
-    (se > 0 && ep > 0 ? "&se=" + se + "&ep=" + ep : "");
+    (se > 0 && ep > 0 ? "&se=" + se + "&ep=" + ep : "") + "&ui=site";
 }
 
 // A Cinedor download page for the title: the files on it carry the Cinedor name.

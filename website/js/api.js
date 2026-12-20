@@ -261,7 +261,8 @@ function canonEntry(it) {
   let list = CANON.get(k);
   if (!list) CANON.set(k, (list = []));
   let c = list.find((x) => nearYear(x.year, y));
-  if (!c) { c = { key: k + "|" + list.length, year: y, name: "", nameRank: -1, poster: "", posterRank: -1 }; list.push(c); }
+  if (!c) { c = { key: k + "|" + list.length, year: y, name: "", nameRank: -1, poster: "", posterRank: -1, rating: "" }; list.push(c); }
+  if (!c.rating && it.src !== "rt" && Number(it.rating) > 0) c.rating = String(it.rating);
   if (!c.year && y) c.year = y;
   const r = NAME_RANK[it.src] || 0;
   if (it.name && r > c.nameRank) { c.name = it.name; c.nameRank = r; }
@@ -275,13 +276,13 @@ export function canon(it) {
   if (!it || it._canon) return it;
   const c = canonEntry(it);
   if (!c) return it;
-  return { ...it, name: c.name || it.name, poster: c.poster || it.poster, year: it.year || (c.year ? String(c.year) : ""), _canon: c.key };
+  return { ...it, name: c.name || it.name, poster: c.poster || it.poster, year: it.year || (c.year ? String(c.year) : ""), rating: Number(it.rating) > 0 && it.src !== "rt" ? it.rating : c.rating || (it.src === "rt" ? "" : it.rating), _canon: c.key };
 }
 /** The name and poster a title has now (more servers may have answered since its card was drawn). */
 export function canonNow(key) {
   const k = String(key || "").replace(/\|\d+$/, ""), i = Number((String(key || "").match(/\|(\d+)$/) || [])[1] || 0);
   const c = (CANON.get(k) || [])[i];
-  return c ? { name: c.name, poster: c.poster } : null;
+  return c ? { name: c.name, poster: c.poster, rating: c.rating } : null;
 }
 const matchKey = (it) => { const c = canonEntry(it); return c ? c.key : keyOf(cleanName(it.title)) + "|" + (it.year || "") + "|" + seasonOf(it.title); };
 
@@ -656,20 +657,39 @@ export async function infoFor(it) {
 export async function ratingFor(it) {
   const k = "cd_rt2:" + keyOf(it.name) + "|" + (it.year || "");
   const old = store.get(k, null);
-  if (old && Date.now() - old.at < (old.r ? 3 : 1) * 864e5) return old.r;
+  if (old && Date.now() - old.at < (old.r ? 3 * 864e5 : old.fail ? 10 * 60000 : 864e5)) return old.r;
   const series = it.kind !== "movie";
-  const base = String(it.name).replace(/\s*\b(S\d{1,2}|Season\s*\d+)\b.*$/i, "").replace(/\s*\(\d{4}\)\s*$/, "").trim() || it.name;
+  const base = String(it.name).replace(/\s*\b(S\d{1,2}|Season\s*\d+)\b.*$/i, "").replace(/\s*\(\d{4}\)\s*$/, "").replace(/\s*[:\-–]\s*$/, "").trim() || it.name;
   const want = keyOf(base);
   const y = Number(it.year) || 0;
-  const hits = await s1Search(base);
-  const same = (h) => keyOf(String(h.name).replace(/\s*\b(S\d+(-S?\d+)?|Season\s*\d+)\b.*$/i, "").replace(/\s*\[[^\]]*\]/g, "")) === want;
+  // Only the rating is read here, so MovieBox's search is used even when its videos are turned off.
+  const res = await rateSearch(base);
+  const hits = res || [];
+  const strip = (n) => keyOf(String(n).replace(/\s*\b(S\d+(-S?\d+)?|Season\s*\d+)\b.*$/i, "").replace(/\s*\[[^\]]*\]/g, "").replace(/\s*\(\d{4}\)\s*$/, ""));
+  const same = (h) => strip(h.name) === want || strip(h.title || "") === want;
   const yearOk = (h) => !y || !Number(h.year) || Math.abs(Number(h.year) - y) <= 1 || series;
   const kindOk = (h) => (h.kind === "movie") === !series || h.kind === "anime" || it.kind === "anime";
   const hit = hits.find((h) => same(h) && yearOk(h) && kindOk(h) && Number(h.rating) > 0) || hits.find((h) => same(h) && yearOk(h) && Number(h.rating) > 0);
   let r = hit ? Number(hit.rating).toFixed(1) : "";
-  if (!r) { const d = await infoFor(it); r = d && d.item && Number(d.item.rating) > 0 ? Number(d.item.rating).toFixed(1) : ""; }
-  store.set(k, { at: Date.now(), r });
+  if (!r && res && cfg.s1On) { const d = await infoFor(it).catch(() => null); r = d && d.item && Number(d.item.rating) > 0 ? Number(d.item.rating).toFixed(1) : ""; }
+  store.set(k, { at: Date.now(), r, fail: !res });
   return r;
+}
+/** Remembers a rating found on a title page, so its poster shows it too. */
+export function keepRating(it, r) {
+  if (!it || !it.name || !(Number(r) > 0)) return;
+  store.set("cd_rt2:" + keyOf(it.name) + "|" + (it.year || ""), { at: Date.now(), r: Number(r).toFixed(1) });
+}
+// MovieBox search for ratings: null when MovieBox did not answer (tried again in 10 minutes).
+async function rateSearch(q) {
+  const hit = mem.get("s1q" + q);
+  if (hit && Array.isArray(hit.value) && hit.value.length) return hit.value;
+  try {
+    await mbSession();
+    const d = await mbFetch("/wefeed-h5api-bff/subject/search", { keyword: q, page: 1, perPage: 24, subjectType: 0 });
+    if (!d) return null;
+    return (d.items || []).filter((x) => x.subjectType === 1 || x.subjectType === 2).map(fromMB);
+  } catch (e) { return null; }
 }
 
 // ---------- Cinedor 3 (bdhdmusic23): download-only ----------
