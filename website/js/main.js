@@ -3,7 +3,7 @@
 import {
   cfg, loadConfig, sectionOn, store, enc, merge, s2Home, s2List, s2Search, s2Detail, s2Qualities, mkvOnly, dubsOnS2, vixFor, vixUrl,
   s4List, s4Detail, findOnS2, findOnS3, isAdultTitle, searchAll, s1Home, s1Detail, s3List, s3Detail, channels, cleanName, yearOf, langOf, isDub, storyEdit,
-  site, srvOn, rowOn, partOn, siteMode, siteShow, siteLive, sitePinned, siteTrending, siteFiles, tellNew, s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, infoFor, ratingFor, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
+  site, srvOn, rowOn, partOn, siteMode, siteShow, siteLive, sitePinned, siteTrending, siteFiles, tellNew, s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, canon, canonNow, siteEntry, infoFor, ratingFor, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
 } from "./api.js";
 import { play, qNum, closePlayer, preparePlayer, showFail, setDubs } from "./player.js";
 import { resolveTitle, playerUrl, downloadPage, downloadFile, episodeFiles } from "./cinedor.js";
@@ -91,9 +91,13 @@ function card(it, extra = "") {
   if (it && it.src && !srvOn(it.src)) return "";
   // Every title shown goes to Website Admin → Posters once (new ones wait there).
   tellNew([it]);
+  // One name and one poster for a title, whichever server it came from.
+  const raw = it;
+  it = canon(it);
   // Website Admin: hidden or deleted titles do not show; edits, Pin and Trending do.
   it = siteShow(it);
   if (!it) return "";
+  const own = !!(siteEntry(raw) && ((siteEntry(raw).e || {}).name || (siteEntry(raw).e || {}).poster));
   const pin = (webOpt("pinBadge") ? pinOf(it) : null) || (it._pin ? {} : null);
   const cap = webOpt("caption") ? ((pinOf(it) || {}).caption || it.caption || autoCap(it)) : "";
   const q = webOpt("quality") ? it._badge || qualityTag(it.title) : "";
@@ -105,7 +109,7 @@ function card(it, extra = "") {
   const pic = it.poster
     ? posterImg(it.poster, 360)
     : "";
-  return '<a class="card' + (it.adult ? " adult" : "") + '" href="' + titleHref(it) + '" aria-label="' + esc(it.name) + '" data-k="' + esc(viewKey(it)) + '"' +
+  return '<a class="card' + (it.adult ? " adult" : "") + '" href="' + titleHref(it) + '" aria-label="' + esc(it.name) + '" data-k="' + esc(viewKey(it)) + '"' + (it._canon && !own ? ' data-c="' + esc(it._canon) + '"' : "") +
     (!rate && webOpt("rating") ? ' data-rn="' + esc(it.name) + '" data-ry="' + esc(it.year || "") + '" data-rk="' + esc(it.kind || "") + '"' : "") + ">" +
     '<div class="pic"><div class="ph">' + esc(it.name) + "</div>" + pic +
     // Top-left corner: pin, then the rating under it. Top-right: quality.
@@ -167,7 +171,27 @@ function watchRatings() {
   if (!rateSeen) return;
   document.querySelectorAll(".card[data-rn]:not([data-rw])").forEach((el) => { el.dataset.rw = "1"; rateSeen.observe(el); });
 }
-new MutationObserver(() => { fillStats(); watchRatings(); }).observe(view, { childList: true, subtree: true });
+// A card drawn before a better server answered gets that title's one name and poster afterwards.
+let canonTimer = 0;
+function fixCanon() {
+  clearTimeout(canonTimer);
+  canonTimer = setTimeout(() => {
+    document.querySelectorAll(".card[data-c]").forEach((a) => {
+      const c = canonNow(a.dataset.c);
+      if (!c) return;
+      const nm = a.querySelector(".name");
+      if (nm && c.name && nm.firstChild && nm.firstChild.nodeType === 3 && nm.firstChild.nodeValue.trim() !== c.name) {
+        nm.firstChild.nodeValue = c.name + (nm.querySelector(".yr") ? " " : "");
+        a.setAttribute("aria-label", c.name);
+        const ph = a.querySelector(".ph"); if (ph) ph.textContent = c.name;
+      }
+      const img = a.querySelector(".pic img");
+      if (c.poster && img && img.dataset.o !== c.poster) { img.dataset.o = c.poster; img.src = thumb(c.poster, 360); }
+      else if (c.poster && !img) { const pic = a.querySelector(".pic .ph"); if (pic) pic.insertAdjacentHTML("afterend", posterImg(c.poster, 360)); }
+    });
+  }, 300);
+}
+new MutationObserver(() => { fillStats(); watchRatings(); fixCanon(); }).observe(view, { childList: true, subtree: true });
 const skeletons = (n) => Array.from({ length: n }, () => '<div class="skel"></div>').join("");
 
 function setNav(name) {
@@ -745,7 +769,7 @@ async function titlePage(src, path) {
   // 18+ titles open only after the visitor says they are 18 or older.
   if (it && (it.adult || (await isAdultTitle(it))) && !ageOk()) { if (token === route.token) ageGate(() => titlePage(src, path)); return; }
   if (token !== route.token) return;
-  if (it) it = siteShow(it);
+  if (it) it = siteShow(canon(it));
   if (!it) { view.innerHTML = '<div class="empty"><b>This title was not found</b>It may have been removed. <a style="color:var(--accent)" href="#/search?q=">Search</a></div>'; return; }
   countView(it, "page"); // opening a title page is one view (once per visitor every 6 hours)
   const poster = it.poster || (d && d.poster) || "";

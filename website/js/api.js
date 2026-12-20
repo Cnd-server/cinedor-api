@@ -244,7 +244,46 @@ export function keyOf(t) {
     .replace(/[^a-z0-9ঀ-৿]+/g, " ")
     .trim();
 }
-const matchKey = (it) => keyOf(cleanName(it.title)) + "|" + (it.year || "") + "|" + seasonOf(it.title);
+// One title on every server: the same key whatever the server calls it ("O.M: Operation Mole",
+// "O M Operation Mole 2026 Bengali Dubbed…", "OM Operation Mole Hindi ORG"): no language, dub or
+// quality words, no spaces or dots. Years may differ by one (release vs. upload) or be missing.
+const bareOf = (it) => keyOf(cleanName(it.title || it.name || "")).replace(/\band\b/g, "").replace(/\s+/g, "") || keyOf(it.name || "").replace(/\s+/g, "");
+const seasonKey = (it) => seasonOf(it.title || "") || seasonOf(it.name || "");
+const yearNum = (it) => Number(it.year || yearOf(it.title || "")) || 0;
+const nearYear = (a, b) => !a || !b || Math.abs(a - b) <= 1;
+// Every copy seen on this page: one name and one poster for each title, from the best server.
+const NAME_RANK = { s1: 7, s4: 6, s2: 5, s7: 4, s5: 3, s6: 3, rt: 2, s3: 1 };
+const CANON = new Map();
+function canonEntry(it) {
+  const k = bareOf(it) + "|" + seasonKey(it);
+  if (k.length < 3) return null;
+  const y = yearNum(it);
+  let list = CANON.get(k);
+  if (!list) CANON.set(k, (list = []));
+  let c = list.find((x) => nearYear(x.year, y));
+  if (!c) { c = { key: k + "|" + list.length, year: y, name: "", nameRank: -1, poster: "", posterRank: -1 }; list.push(c); }
+  if (!c.year && y) c.year = y;
+  const r = NAME_RANK[it.src] || 0;
+  if (it.name && r > c.nameRank) { c.name = it.name; c.nameRank = r; }
+  const good = it.poster && !GOOGLE_THUMB.test(it.poster);
+  const pr = it.poster ? r + (good ? 10 : 0) : -1;
+  if (pr > c.posterRank) { c.poster = it.poster; c.posterRank = pr; }
+  return c;
+}
+/** The one name and poster this title has on the whole site (the Admin's edits still come after). */
+export function canon(it) {
+  if (!it || it._canon) return it;
+  const c = canonEntry(it);
+  if (!c) return it;
+  return { ...it, name: c.name || it.name, poster: c.poster || it.poster, year: it.year || (c.year ? String(c.year) : ""), _canon: c.key };
+}
+/** The name and poster a title has now (more servers may have answered since its card was drawn). */
+export function canonNow(key) {
+  const k = String(key || "").replace(/\|\d+$/, ""), i = Number((String(key || "").match(/\|(\d+)$/) || [])[1] || 0);
+  const c = (CANON.get(k) || [])[i];
+  return c ? { name: c.name, poster: c.poster } : null;
+}
+const matchKey = (it) => { const c = canonEntry(it); return c ? c.key : keyOf(cleanName(it.title)) + "|" + (it.year || "") + "|" + seasonOf(it.title); };
 
 // ---------- Admin title edits ----------
 function edits() { return (cfg.raw && cfg.raw.titleEdits) || {}; }
@@ -854,13 +893,19 @@ export function merge(...lists) {
     const k = matchKey(it);
     const have = out.get(k);
     if (!have) { out.set(k, { ...it, also: [] }); continue; }
+    // Cinedor 3 (BDHD) only downloads: a copy from a server that plays takes its place.
+    if (have.src === "s3" && it.src !== "s3") {
+      const { also, ...old } = have;
+      out.set(k, { ...it, also: [...also, old], poster: it.poster || have.poster, dub: have.dub || it.dub, adult: have.adult || it.adult, lang: it.lang || have.lang });
+      continue;
+    }
     have.also.push(it);
     if ((!have.poster || isGoogleThumb(have.poster)) && it.poster && !isGoogleThumb(it.poster)) have.poster = it.poster;
     if (!have.dub && it.dub) have.dub = true;
     if (it.adult) have.adult = true;
     if (!have.lang && it.lang) have.lang = it.lang;
   }
-  return [...out.values()];
+  return [...out.values()].map((x) => { const c = canon(x); return { ...c, also: x.also }; });
 }
 const isGoogleThumb = (u) => GOOGLE_THUMB.test(u);
 
