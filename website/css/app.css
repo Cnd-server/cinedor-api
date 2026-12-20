@@ -1421,3 +1421,10 @@ body.sub main { padding-top: 10px !important; }
 /* The audio of each download file */
 .file .f-lang { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px; font-style: normal; font-size: 11.5px; font-weight: 700; vertical-align: 2px; background: rgba(56, 189, 248, 0.14); color: #38bdf8; }
 .file .f-lang.bn { background: rgba(34, 197, 94, 0.16); color: #22c55e; }
+
+/* Poster badges, tidy: the yellow note fits on one line, download-only titles say "Download" bottom-right */
+.card .pic span.b-cap { max-width: 100% !important; font-size: 10.5px !important; padding: 4px 9px !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .pic span.b-kind.b-dl { display: inline-flex; align-items: center; gap: 3px; background: linear-gradient(135deg, #2563eb, #1d4ed8) !important; color: #fff; }
+.card .pic span.b-kind.b-dl svg { width: 11px; height: 11px; fill: none; stroke: #fff; stroke-width: 2.6; flex: none; }
+.card .b-row i:only-child { display: none; }
+.strip .card .pic span.b-cap { font-size: 10px !important; padding: 4px 8px !important; }

@@ -98,7 +98,7 @@ function autoCap(it) {
   const L = (x) => (x ? langBn(x) + " " : "");
   if (/\bmulti\s*audio\b/i.test(t)) return "Multi Audio";
   if (/\bdual\s*audio\b/i.test(t)) return "Dual Audio" + (/\besubs?\b/i.test(t) ? " · ESub" : "");
-  if (it.dub || /\bdubbed\b/i.test(t)) return (L(it.lang) + (/\borg\b/i.test(t) ? "ORG Dubbed" : "Dubbed")).trim();
+  if (it.dub || /\bdubbed\b/i.test(t)) return (L(it.lang) + (/\borg\b/i.test(t) ? "ORG Dub" : "Dubbed")).trim();
   if (/\besubs?\b/i.test(t)) return "ESub";
   return "";
 }
@@ -120,7 +120,11 @@ function card(it, extra = "") {
   const rate = webOpt("rating") && realRating ? '<span class="b-rate">' + icon.star + esc(Number(it.rating).toFixed(1)) + "</span>" : "";
   const lang = !webOpt("badges") ? "" : it.dub ? '<span class="b-lang dub">' + esc(it.lang ? langBn(it.lang) + " Dub" : "Dubbed") + "</span>"
     : it.lang ? '<span class="b-lang">' + esc(langBn(it.lang)) + "</span>" : "";
-  const kind = webOpt("badges") ? '<span class="b-kind">' + esc(kindLabel[it.kind] || "Movie") + "</span>" : "";
+  // Bottom of the poster, kept short: the yellow note, then one row with the language (only when the
+  // note does not already say it) and the type, or "Download" for a download-only title.
+  const kind = it.src === "s3" ? '<span class="b-kind b-dl">' + icon.down + "Download</span>"
+    : webOpt("badges") ? '<span class="b-kind">' + esc(kindLabel[it.kind] || "Movie") + "</span>" : "";
+  const langShown = cap ? "" : lang;
   const pic = it.poster
     ? posterImg(it.poster, 360)
     : "";
@@ -128,8 +132,8 @@ function card(it, extra = "") {
     (!rate && webOpt("rating") ? ' data-rn="' + esc(it.name) + '" data-ry="' + esc(it.year || "") + '" data-rk="' + esc(it.kind || "") + '"' : "") + ">" +
     '<div class="pic"><div class="ph">' + esc(it.name) + "</div>" + pic +
     // Top-left corner: pin, then the rating under it. Top-right: quality.
-    '<div class="b-top"><div class="b-left">' + (pin ? '<span class="b-pin">' + icon.pin + "PINNED</span>" : "") + (it.src === "s3" ? '<span class="b-dlonly">' + icon.down + "DOWNLOAD ONLY</span>" : "") + (it._tr || HOT.has(viewKey(it)) ? TREND_BADGE : "") + rate + "</div>" + (q ? '<span class="b-q">' + esc(q) + "</span>" : "") + "</div>" +
-    '<div class="b-bottom">' + (cap ? '<span class="b-cap">' + esc(cap) + "</span>" : "") + '<div class="b-row">' + (lang || "<i></i>") + kind + "</div></div>" +
+    '<div class="b-top"><div class="b-left">' + (pin ? '<span class="b-pin">' + icon.pin + "PINNED</span>" : "") + (it._tr || HOT.has(viewKey(it)) ? TREND_BADGE : "") + rate + "</div>" + (q ? '<span class="b-q">' + esc(q) + "</span>" : "") + "</div>" +
+    '<div class="b-bottom">' + (cap ? '<span class="b-cap">' + esc(cap) + "</span>" : "") + '<div class="b-row">' + (langShown || "<i></i>") + kind + "</div></div>" +
     (it.adult ? '<span class="b-18">18+</span>' : "") + extra + "</div>" +
     '<p class="stat" hidden></p>' +
     '<p class="name">' + esc(it.name) + (it.year ? ' <span class="yr">(' + esc(it.year) + ")</span>" : "") + "</p></a>";
@@ -295,8 +299,8 @@ async function home() {
   // Cinedor 1 (MovieBox) sections, then Cinedor 3 (download-only) when the Admin turned it on.
   const mbRows = s1Home();
   if (rowOn("mb") && srvOn("s1")) for (let i = 0; i < 4; i++) plan.push({ id: "mb" + i, title: "", items: mbRows.then((rows) => (rows[i] ? rows[i].items : [])), titleFrom: mbRows.then((rows) => (rows[i] ? rows[i].title : "")) });
-  if (cfg.s3On && rowOn("bd")) plan.push({ id: "bd", title: "Cinedor 3 · Download Only", items: s3List(1) });
-  if (rowOn("s7") && srvOn("s7")) plan.push({ id: "s7", title: "New on Cinedor 7", items: s7List("new", 1).then((r) => r.items.filter((x) => !x.adult).slice(0, 24)) });
+  if (cfg.s3On && rowOn("bd")) plan.push({ id: "bd", title: "Download Only", items: s3List(1) });
+  if (rowOn("s7") && srvOn("s7")) plan.push({ id: "s7", title: "New Releases", items: s7List("new", 1).then((r) => r.items.filter((x) => !x.adult).slice(0, 24)) });
   for (const k of ["dubbed", "series", "anime", "korean", "hindi", "south", "hollywood"]) {
     if (!rowOn(k)) continue;
     plan.push({ id: k, title: CATS[k].title, items: catPageN(k, 1).then((r) => r.items.slice(0, 24)), more: k === "series" || k === "anime" ? "#/" + k : "#/c/" + k });
