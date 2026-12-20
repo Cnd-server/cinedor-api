@@ -96,3 +96,9 @@ export async function downloadFile(it, f, se, ep) {
   return page + "&pick=" + (f.i || 0) + "&q=" + enc(f.rawQuality || "") + "&sz=" + enc(f.size || "") + "&srv=" + enc(f.src || "") +
     (se > 0 && ep > 0 ? "&se=" + se + "&ep=" + ep : "");
 }
+
+// The files of one episode that was not opened yet (the API gives the first ones with the title).
+export async function episodeFiles(it, se, ep) {
+  const r = await call("/u/episode?src=" + enc(it.src) + "&id=" + enc(it.path || it.id) + "&name=" + enc(it.title || it.name || "") + "&se=" + se + "&ep=" + ep, {}, 30000);
+  return ((r && r.ok && r.episode && r.episode.downloads) || []).map(fileOf);
+}

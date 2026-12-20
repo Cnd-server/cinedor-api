@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.2.3";
+const VERSION = "3.2.4";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -961,7 +961,16 @@ async function renderBrandedDownloadPage(linkId, url, request) {
     const n = parseInt(url.searchParams.get("pick") || "-1", 10);
     // An episode's file: ?se=&ep= picks from that episode's downloads.
     const pse = parseInt(url.searchParams.get("se") || "0", 10) || 0, pep = parseInt(url.searchParams.get("ep") || "0", 10) || 0;
-    const epRow = pse > 0 && pep > 0 ? eps.find((e) => Number(e.season || 1) === pse && Number(e.episode) === pep) : null;
+    let epRow = pse > 0 && pep > 0 ? eps.find((e) => Number(e.season || 1) === pse && Number(e.episode) === pep && (e.downloads || []).length) : null;
+    // An episode the title page did not open yet: look it up now.
+    if (pse > 0 && pep > 0 && !epRow) {
+      const one = await within(resolveUniversalEpisodeWorker(verified.link.src, verified.link.external_id, pse, pep, verified.link.title), 25000).catch(() => null);
+      const got = one && one.episode;
+      if (got && (got.downloads || []).length) {
+        epRow = got;
+        for (const d of got.downloads) if (d && d.url && !sealedT.has(d.url)) sealedT.set(d.url, await sealLink({ u: String(d.url) }));
+      }
+    }
     const pool = epRow ? (epRow.downloads || []) : (pse > 0 && pep > 0 ? [] : dls);
     const same = (d) => d && norm(d.quality) === wq && (!wsz || norm(d.size) === wsz) && (!wsrc || norm(d.src) === wsrc);
     const d = same(pool[n]) ? pool[n] : (pool.find(same) || pool.find((x) => x && norm(x.quality) === wq && (!wsz || norm(x.size) === wsz)) || pool.find((x) => x && norm(x.quality) === wq));
@@ -1897,7 +1906,7 @@ async function resolveS2Worker(s2Path, d, epMap, seasonMap, downloadOptions, str
     }
     const seMatches = rawEps.filter((e) => (Number(e.season) || 1) === wantedSe);
     const pool = seMatches.length ? seMatches : rawEps;
-    const picked = onlyEp > 0 ? pool.filter((e) => Number(e.episode) === onlyEp) : pool.slice(0, 3);
+    const picked = onlyEp > 0 ? pool.filter((e) => Number(e.episode) === onlyEp) : pool.slice().sort((a, b) => (Number(a.episode) || 0) - (Number(b.episode) || 0)).slice(0, 3);
     const targets = picked.length > 0 ? picked : (onlyEp > 0 ? [{ season: wantedSe, episode: onlyEp, title: "Episode " + onlyEp, streams: [] }] : []);
     await Promise.all(targets.map(async (ep) => {
       const seNum = Number(ep.season) || wantedSe, epNum = Number(ep.episode) || onlyEp || 1;
@@ -1916,6 +1925,13 @@ async function resolveS2Worker(s2Path, d, epMap, seasonMap, downloadOptions, str
         mergeEpGroup(epMap, { season: seNum, episode: epNum, title: ep.title || ("Episode " + epNum), streams: epSts, downloads: epDls });
       }
     }));
+    // Every other episode is listed too; its videos and files come when it is opened (/u/episode).
+    if (onlyEp <= 0) {
+      for (const e of rawEps) {
+        const seNum = Number(e.season) || 1, epNum = Number(e.episode) || 0;
+        if (epNum > 0 && !epMap.has(seNum + ":" + epNum)) mergeEpGroup(epMap, { season: seNum, episode: epNum, title: e.title || ("Episode " + epNum), streams: [], downloads: [] });
+      }
+    }
   }
   return s2It;
 }

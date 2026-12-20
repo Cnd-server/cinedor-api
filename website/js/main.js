@@ -6,7 +6,7 @@ import {
   s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, infoFor, ratingFor, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
 } from "./api.js";
 import { play, qNum, closePlayer, preparePlayer, showFail, setDubs } from "./player.js";
-import { resolveTitle, playerUrl, downloadPage, downloadFile } from "./cinedor.js";
+import { resolveTitle, playerUrl, downloadPage, downloadFile, episodeFiles } from "./cinedor.js";
 
 const view = document.getElementById("view");
 const PHONE_APK = "/app.apk";
@@ -777,20 +777,28 @@ async function titlePage(src, path) {
     };
     drawFiles = () => {
       let se = 0, ep = 0, list = api.files || [];
-      if (isSeries && (api.episodes || []).some((e) => (e.files || []).length)) {
+      if (isSeries && (api.episodes || []).length) {
         se = state.se || 1;
         ep = state.ep || ((api.episodes || []).filter((e) => e.season === se).sort((a, b) => a.episode - b.episode)[0] || {}).episode || 0;
         const e = (api.episodes || []).find((x) => x.season === se && x.episode === ep);
         list = (e && e.files) || [];
+        // An episode not opened yet: its files come from the API now.
+        if (e && !list.length && !e.asked) {
+          e.asked = true;
+          box.innerHTML = '<p class="note">Episode ' + String(ep).padStart(2, "0") + ": finding the files…</p>";
+          episodeFiles(it, se, ep).then((files) => { e.files = files; if (state.se === se && (state.ep || ep) === ep) drawFiles(); });
+          return;
+        }
       }
-      // Files with a size first (biggest quality first), then the rest. Cinedor 1 (MovieBox) files go last:
+      // Cinedor 1 (MovieBox) files go after the others of the same quality:
       // their host often sends the video to play in the browser instead of saving it.
       const s1 = (f) => (f.src === "s1" ? 1 : 0);
-      const fl = list.slice().sort((a, b) => s1(a) - s1(b) || (b.size ? 1 : 0) - (a.size ? 1 : 0) || qNum(b.quality) - qNum(a.quality));
+      // Every quality, best first. "Auto" is a stream for the player, not a file.
+      const fl = list.filter((f) => !/^auto$/i.test(String(f.quality || "").trim()))
+        .sort((a, b) => qNum(b.quality) - qNum(a.quality) || s1(a) - s1(b) || (b.size ? 1 : 0) - (a.size ? 1 : 0));
       const head = ep ? '<p class="note" style="margin:0 0 10px">Episode ' + String(ep).padStart(2, "0") + (se > 1 ? " · Season " + se : "") + "</p>" : "";
       box.innerHTML = fl.length
-        ? head + '<div class="files">' + fl.slice(0, 10).map((f, n) => '<button class="file" type="button" data-f="' + n + '" style="width:100%;text-align:left;cursor:pointer;font:inherit;color:inherit"><div><b>' + esc(f.quality) + "</b><br><span>" + esc(sub(f) || "MP4") + '</span></div><span style="margin-left:auto;color:var(--red,#e50914)">' + icon.down + "</span></button>").join("") + "</div>" +
-          '<p class="note" style="margin-top:12px"><a href="#" id="dlPage" style="color:inherit;text-decoration:underline">' + (isSeries ? "All episodes and files" : "All files") + "</a></p>"
+        ? head + '<div class="files">' + fl.map((f, n) => '<button class="file" type="button" data-f="' + n + '" style="width:100%;text-align:left;cursor:pointer;font:inherit;color:inherit"><div><b>' + esc(f.quality) + "</b><br><span>" + esc(sub(f) || "MP4") + '</span></div><span style="margin-left:auto;color:var(--red,#e50914)">' + icon.down + "</span></button>").join("") + "</div>"
         : '<p class="note">' + (isSeries ? "Every episode is on the download page." : "The files are on the download page.") + "</p>" +
           '<div class="actions" style="margin-top:14px"><button class="btn primary" type="button" id="dlPage">' + icon.down + " Open the download page</button></div>";
       box.querySelectorAll("[data-f]").forEach((b) => {
@@ -806,7 +814,8 @@ async function titlePage(src, path) {
           finally { setTimeout(() => { b.disabled = false; }, 4000); }
         };
       });
-      document.getElementById("dlPage").onclick = (e) => { e.preventDefault(); openWith(e.currentTarget, () => downloadPage(it)); };
+      const pageBtn = document.getElementById("dlPage");
+      if (pageBtn) pageBtn.onclick = (e) => { e.preventDefault(); openWith(e.currentTarget, () => downloadPage(it)); };
     };
     drawFiles();
   }
