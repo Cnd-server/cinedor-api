@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.4.2";
+const VERSION = "3.4.3";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -1950,6 +1950,38 @@ async function resolveS2Worker(s2Path, d, epMap, seasonMap, downloadOptions, str
   return s2It;
 }
 
+// The names a title may carry on the other servers, and a test for "this hit is the same title".
+// Exact names: the title's own name, the name the website sent and the one in its address
+// ("om-operation-mole"). Part names ("Avengers" of "Avengers: Doomsday") only count when the year matches too.
+function twinNames(item, nameHint, src, id) {
+  // "O.M: Operation Mole Hindi Dubbed ORG" and "O M Operation Mole" are one film: language, dub and
+  // release words are left out of the comparison.
+  const EXTRA = /\b(?:(?:hindi|bangla|bengali|english|tamil|telugu|malayalam|kannada|korean|japanese|chinese|dual|multi)\s*(?:dubbed|dub|audio)|dubbed|dual audio|multi audio|org|uncut|web[\s-]?dl|webrip|hdtc|hdts|hdrip|bluray|\d{3,4}p|4k|full hd|hd)\b/gi;
+  const tight = (k) => keyOf(String(k).replace(RELEASE_TAGS, " ").replace(EXTRA, " ")).replace(/\s+/g, "");
+  const full = new Set(), part = new Set(), queries = [];
+  const addFull = (n) => { const k = tight(noSeason(n)); if (k.length >= 2) full.add(k); };
+  const addPart = (n) => { const k = tight(noSeason(n)); if (k.length >= 4) part.add(k); };
+  const names = [item.name, cleanName(nameHint || "")].filter(Boolean);
+  // A readable address: "om-operation-mole" or "movies/o-m-operation-mole" (not MovieBox's "…-smUtDaFJ5L4" ids).
+  let slug = String(src === "s4" || src === "s5" ? id || "" : "").split("/").filter(Boolean).pop() || "";
+  slug = /^[a-z0-9-]+$/.test(slug) && /[a-z]{2}/.test(slug) ? slug.replace(/-(s\d+(-\d+)?|\d{4})$/i, "").replace(/-/g, " ") : "";
+  if (slug) names.push(slug);
+  for (const n of names) {
+    addFull(n);
+    for (const bit of String(n).split(/\s*(?::|\s[-–|]\s)\s*/)) if (bit && bit !== n) addPart(bit);
+  }
+  for (const n of [noSeason(item.name), slug && noSeason(slug), cleanName(nameHint || "") && noSeason(cleanName(nameHint))]) {
+    if (n && queries.length < 2 && !queries.some((q) => tight(q) === tight(n))) queries.push(n);
+  }
+  const same = (h) => {
+    const k = tight(noSeason((h && (h.name || h.title)) || ""));
+    if (!k) return false;
+    if (full.has(k)) return true;
+    return part.has(k) && !!item.year && !!h.year && String(h.year) === String(item.year);
+  };
+  return { queries, same };
+}
+
 async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint = "movie") {
   const downloadOptions = [], s4PageDownloads = [], streamOptions = [], audioList = [];
   const episodeMap = new Map(), seasonMap = new Map();
@@ -2090,19 +2122,23 @@ async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint 
     }
   }
 
-  // Twin fallback / download enrichment across S1, S2, S3, S5, and S6 in parallel
+  // Twin fallback / download enrichment across every other server in parallel.
+  // A title can carry another name on each server ("OM Chapter 1: Udhiram" here, "O.M: Operation Mole"
+  // there), so each server is searched with up to two names and a hit is accepted on any of them.
   if (item.name) {
+    const nm = twinNames(item, nameHint, src, id);
+    const look = (fn) => Promise.all(nm.queries.map((q) => within(fn(q), 8000, []))).then((r) => r.flat());
     const [s1Hits, s3Hits, s2Hits, s5Hits, s6Hits, s7Hits] = await Promise.all([
-      src !== "s1" ? within(s1Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
-      src !== "s3" && item.kind === "movie" ? within(s3Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
-      src !== "s2" ? within(s2Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
-      src !== "s5" ? within(s5Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
-      src !== "s6" ? within(s6Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
-      src !== "s7" && item.kind === "movie" ? within(s7Search(noSeason(item.name)), 8000, []) : Promise.resolve([]),
+      src !== "s1" ? look(s1Search) : Promise.resolve([]),
+      src !== "s3" && item.kind === "movie" ? look(s3Search) : Promise.resolve([]),
+      src !== "s2" ? look(s2Search) : Promise.resolve([]),
+      src !== "s5" ? look(s5Search) : Promise.resolve([]),
+      src !== "s6" ? look(s6Search) : Promise.resolve([]),
+      src !== "s7" && item.kind === "movie" ? look(s7Search) : Promise.resolve([]),
     ]);
     await Promise.all([
       (async () => {
-        const s1Match = s1Hits.find((h) => keyOf(noSeason(h.name)) === keyOf(noSeason(item.name)));
+        const s1Match = s1Hits.find(nm.same);
         if (!s1Match) return;
         const s1d = await within(s1Detail(s1Match.path, seasonOf(item.title) || 0), 9000);
         if (!s1d) return;
@@ -2126,17 +2162,17 @@ async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint 
         }
       })(),
       (async () => {
-        const s3Match = s3Hits.find((h) => keyOf(h.name) === keyOf(item.name));
+        const s3Match = s3Hits.find(nm.same);
         if (s3Match) for (const f of s3Match.files) if (isSafePublicUrl(f.url)) downloadOptions.push({ src: "s3", serverName: SERVER_NAMES.s3, quality: f.quality, format: "MP4", size: f.size, language: s3Match.lang, url: f.url, verified: true });
       })(),
       (async () => {
-        const s2Match = s2Hits.find((h) => keyOf(noSeason(h.name)) === keyOf(noSeason(item.name)));
+        const s2Match = s2Hits.find(nm.same);
         if (!s2Match) return;
         const s2d = await within(s2Detail(s2Match.path), 9000);
         if (s2d) await resolveS2Worker(s2Match.path, s2d, episodeMap, seasonMap, downloadOptions, streamOptions, seasonOf(item.title) || 1);
       })(),
       (async () => {
-        const s5Match = s5Hits.find((h) => keyOf(h.name) === keyOf(item.name));
+        const s5Match = s5Hits.find(nm.same);
         if (!s5Match) return;
         const s5d = await within(s5Detail(s5Match.path), 9000);
         if (!s5d) return;
@@ -2150,7 +2186,7 @@ async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint 
         if (s5d.playerUrl && isSafePublicUrl(s5d.playerUrl)) streamOptions.push({ src: "s5", serverName: SERVER_NAMES.s5, type: "embed", quality: "HD Embed", language: s5d.item.lang, url: s5d.playerUrl });
       })(),
       (async () => {
-        const s6Match = s6Hits.find((h) => keyOf(h.name) === keyOf(item.name));
+        const s6Match = s6Hits.find(nm.same);
         if (!s6Match) return;
         const s6d = await within(s6Detail(s6Match.id), 9000);
         if (!s6d) return;
@@ -2163,7 +2199,7 @@ async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint 
       })(),
       (async () => {
         // Cinedor 7: the same film (movies only; its series are season packs with their own episode keys).
-        const m7 = s7Hits.find((h) => h.kind === "movie" && keyOf(h.name) === keyOf(item.name) && (!item.year || !h.year || h.year === item.year));
+        const m7 = s7Hits.find((h) => h.kind === "movie" && nm.same(h) && (!item.year || !h.year || h.year === item.year));
         if (!m7) return;
         const pl = await within(s7Player(m7.id[0], m7.id.slice(1), 0), 9000);
         const o = s7Options((pl && pl.sources) || [], [], m7.lang || item.lang);
