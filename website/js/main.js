@@ -861,14 +861,24 @@ async function titlePage(src, path) {
   const lastKey = "cd_last:" + itemKey(it);
   const last = store.get(lastKey, null);
   if (last && seasons.includes(last.se)) state.se = last.se;
-  const metas = [it.rating && Number(it.rating) > 0 ? "IMDb " + Number(it.rating).toFixed(1) : "", d && d.country, it.year, audioTag(it, d), isSeries ? seasons.length + (seasons.length === 1 ? " season · " : " seasons · ") + eps.length + " episodes" : kindLabel[it.kind],
-    ...((d && d.qualities) || []).slice(0, 3)].filter(Boolean);
+  // Ticket card: the stub shows IMDb, year, type and the best quality; the chips show the rest.
+  const quals = ((d && d.qualities) || []).slice(0, 4);
+  const rate = it.rating && Number(it.rating) > 0 ? Number(it.rating).toFixed(1) : "";
+  const best = (quals[0] || "").replace(/^2160p.*/i, "4K").replace(/\s*HEVC/i, "") || "HD";
+  const typeName = it.kind === "movie" ? "Movie" : kindLabel[it.kind] || "Title";
+  const subLine = [audioTag(it, d), d && d.country, isSeries ? seasons.length + (seasons.length === 1 ? " season · " : " seasons · ") + eps.length + " episodes" : ""].filter(Boolean).join(" · ");
+  const metas = quals;
   view.innerHTML =
-    '<article class="detail"><div class="bg" style="background-image:url(\'' + esc(thumb(poster, 240)) + '\')"></div><div class="detail-in">' +
-    (poster ? '<img class="poster" src="' + esc(thumb(poster, 520)) + '" alt="" fetchpriority="high" referrerpolicy="no-referrer" onerror="if(this.dataset.o&&this.src!==this.dataset.o){this.src=this.dataset.o;this.dataset.o=\'\'}else{this.classList.add(\'gone\')}">' : '<div class="poster"></div>') +
-    "<div><span class=\"tag\">" + esc(it.kind === "movie" ? "Movie" : kindLabel[it.kind] || "Title") + "</span><h1>" + esc(it.name) + "</h1>" +
-    '<div class="meta">' + metas.map((m) => '<span class="tag">' + esc(m) + "</span>").join("") + "</div>" +
+    '<article class="detail tkt"><div class="bg" style="background-image:url(\'' + esc(thumb(poster, 240)) + '\')"></div><div class="detail-in">' +
+    (poster ? '<img class="poster" src="' + esc(thumb(poster, 780)) + '" alt="" fetchpriority="high" referrerpolicy="no-referrer" onerror="if(this.dataset.o&&this.src!==this.dataset.o){this.src=this.dataset.o;this.dataset.o=\'\'}else{this.classList.add(\'gone\')}">' : '<div class="poster"></div>') +
+    "<div><h1>" + esc(it.name) + "</h1>" + (subLine ? '<p class="dt-sub">' + esc(subLine) + "</p>" : "") +
+    '<div class="meta">' + metas.map((m, i) => '<span class="tag' + (i ? "" : " q") + '">' + esc(m) + "</span>").join("") + "</div>" +
     (story ? '<p class="story">' + esc(story) + "</p>" : "") +
+    '<div class="dt-cut"></div><div class="dt-stub">' +
+    '<div class="r"><span>IMDb</span><b id="tkRate">' + esc(rate || "—") + "</b></div>" +
+    "<div><span>YEAR</span><b>" + esc(it.year || "—") + "</b></div>" +
+    "<div><span>TYPE</span><b>" + esc(typeName) + "</b></div>" +
+    '<div class="r"><span>BEST</span><b>' + esc(best) + "</b></div></div>" +
     '<div class="actions">' +
     (pd ? '<button class="btn red" id="playBtn" type="button">' + icon.play + (last && isSeries ? " Continue S" + last.se + " E" + last.ep : " Watch Now") + "</button>"
       : hasDl ? '<a class="btn red" href="#files" id="s3Play">' + icon.down + " Download to Watch</a>"
@@ -901,7 +911,8 @@ async function titlePage(src, path) {
     if (!m || token !== route.token) return;
     const meta = document.querySelector(".detail .meta");
     if (Number(m.item.rating) > 0) keepRating(it, m.item.rating);
-    if (meta && !(it.rating && Number(it.rating) > 0) && Number(m.item.rating) > 0) meta.insertAdjacentHTML("afterbegin", '<span class="tag imdb">' + icon.star + "IMDb " + esc(Number(m.item.rating).toFixed(1)) + "</span>");
+    const tkRate = document.getElementById("tkRate");
+    if (tkRate && !(it.rating && Number(it.rating) > 0) && Number(m.item.rating) > 0) tkRate.textContent = Number(m.item.rating).toFixed(1);
     if (meta && m.genre) meta.insertAdjacentHTML("beforeend", m.genre.split(",").slice(0, 3).map((g) => '<span class="tag">' + esc(g.trim()) + "</span>").join(""));
     if (meta && m.country && !(d && d.country)) meta.insertAdjacentHTML("beforeend", '<span class="tag">' + esc(m.country) + "</span>");
     if (!story && m.synopsis && meta) meta.insertAdjacentHTML("afterend", '<p class="story">' + esc(m.synopsis) + "</p>");

@@ -1538,3 +1538,38 @@ a.card .pic span.b-trend.b-trend.b-trend { display: inline-flex; margin: 0 !impo
 a.card .pic span.b-trend.b-trend.b-trend::before, a.card .pic span.b-trend.b-trend.b-trend::after { display: none !important; }
 a.card > .tk-stub { align-self: stretch; }
 a.card > .tk-cut { width: calc(100% - 8px) !important; min-width: 0; display: block !important; }
+
+/* ---------- Title page: ticket card ---------- */
+.detail.tkt { background: transparent !important; border: 0 !important; box-shadow: none !important; overflow: visible; color: var(--text); filter: drop-shadow(0 18px 26px rgba(0, 0, 0, 0.14)); }
+.detail.tkt .bg { display: none !important; }
+.detail.tkt .detail-in { display: block !important; padding: 14px 0 0 !important; background: var(--card); border-radius: 24px; }
+.detail.tkt .detail-in > .poster { display: block; width: calc(100% - 28px) !important; max-width: none; height: 236px; aspect-ratio: auto; margin: 0 14px !important; object-fit: cover; object-position: center 22%; border-radius: 16px; box-shadow: none; border: 0; background: var(--bg1); }
+.detail.tkt .detail-in > .poster.gone { display: none; }
+.detail.tkt .detail-in > div:last-child { text-align: center !important; padding: 14px 16px 16px; }
+.detail.tkt .detail-in > div.poster { display: none; }
+.detail.tkt h1 { color: var(--text); font-size: 24px; font-weight: 900; letter-spacing: -0.02em; margin: 2px 0 4px; }
+.detail.tkt .dt-sub { color: var(--text2); font-size: 13px; margin: 0 0 10px; }
+.detail.tkt .meta { justify-content: center; gap: 6px; }
+.detail.tkt .meta .tag.q { background: var(--text) !important; color: var(--card) !important; border-color: transparent !important; }
+.detail.tkt .story { margin: 12px 0 0; font-size: 14px; line-height: 1.55; }
+.detail.tkt .dt-cut { position: relative; height: 28px; margin: 14px -16px 4px; background:
+  radial-gradient(circle at 0 50%, var(--bg1) 13px, transparent 14px) left / 50% 100% no-repeat,
+  radial-gradient(circle at 100% 50%, var(--bg1) 13px, transparent 14px) right / 50% 100% no-repeat; }
+.detail.tkt .dt-cut::after { content: ""; position: absolute; left: 26px; right: 26px; top: 50%; border-top: 2px dashed var(--border); }
+.detail.tkt .dt-stub { display: grid; grid-template-columns: repeat(4, 1fr); text-align: center; margin-bottom: 14px; }
+.detail.tkt .dt-stub span { display: block; font-size: 10.5px; font-weight: 800; letter-spacing: 0.08em; color: var(--muted, #999); }
+.detail.tkt .dt-stub b { display: block; margin-top: 3px; font-size: 16px; font-weight: 800; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 2px; }
+.detail.tkt .dt-stub .r b { color: #e50914; }
+.detail.tkt .actions { display: grid !important; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 0; }
+.detail.tkt .actions > .btn.red { grid-column: 1 / -1; height: 52px; font-size: 16.5px; border-radius: 16px; background: linear-gradient(180deg, #ff2632, #d3000c) !important; box-shadow: 0 12px 26px -8px rgba(229, 9, 20, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.3) !important; color: #fff !important; }
+.detail.tkt .actions > .btn:not(.red) { flex-direction: row; justify-content: center; height: 44px; padding: 0 4px; gap: 6px; font-size: 12.5px; border-radius: 13px; white-space: nowrap; background: var(--card) !important; border: 1.5px solid var(--border) !important; color: var(--text) !important; box-shadow: none !important; }
+.detail.tkt .actions > .btn:not(.red) svg { width: 17px; height: 17px; color: #e50914; flex: none; }
+@media (max-width: 420px) { .detail.tkt .actions > .btn:not(.red) { flex-direction: column; height: auto; padding: 9px 2px; gap: 4px; font-size: 11.5px; } }
+@media (min-width: 921px) {
+  .detail.tkt { max-width: 560px; margin-left: auto; margin-right: auto; }
+  .detail.tkt .detail-in > .poster { height: 320px; }
+}
+/* While the video plays: a compact card, no poster or stub. */
+.watching .detail.tkt .dt-cut, .watching .detail.tkt .dt-stub { display: none; }
+.watching .detail.tkt .detail-in { padding-top: 0 !important; }
+.watching .detail.tkt .detail-in > div:last-child { text-align: left !important; }
