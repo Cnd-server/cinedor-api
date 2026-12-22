@@ -1024,8 +1024,7 @@ body::before {
   }
   .card .pic span[class^="b-"] { box-shadow: none !important; }
   .card .pic::after { display: none !important; }
-  /* skip drawing rows that are off screen (height only: the width comes from the layout) */
-  .row { content-visibility: auto; contain-intrinsic-block-size: auto 330px; }
+  /* (Off-screen rows are drawn too: skipping them left ghost copies on Android Chrome when a row's height changed.) */
 }
 .player .p-bottom, .player .player-bar, .player .p-center { touch-action: pan-x pinch-zoom; }
 

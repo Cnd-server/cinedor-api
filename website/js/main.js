@@ -322,6 +322,7 @@ async function home() {
     '</div><div class="' + (r.grid ? "grid big" : "strip") + '">' + skeletons(r.grid ? 6 : 8) + "</div></section>").join("");
   // Explore at the bottom: pages, collections, categories, genres and languages.
   if (rowOn("explore") && siteMode() !== "site") {
+    document.querySelectorAll("#explore").forEach((el) => el.remove());
     rows.insertAdjacentHTML("afterend", exploreHTML(""));
     const ex = document.getElementById("explore");
     const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); fillWorlds(); } }, { rootMargin: "400px" });
