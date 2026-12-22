@@ -1053,6 +1053,37 @@ async function titlePage(src, path) {
   }
   if (isSeries && pd) drawEps();
 
+  // Another server first: when this title (or episode) has only another site's player, the same
+  // title on the other servers is tried, and the first one with a video of its own plays instead.
+  const twinCache = new Map();
+  const normT = (t) => cleanName(String(t || "")).toLowerCase().replace(/\bs(eason)?\s*0*\d+\b.*$/i, "").replace(/[^a-z0-9]+/g, " ").trim();
+  function outsideOnly(r, se, ep) {
+    if (!r) return false;
+    if (isSeries && ep) { const e = (r.episodes || []).find((x) => x.season === se && x.episode === ep); if (e && e.direct) return false; if (e && e.outside) return true; }
+    return !!r.outside;
+  }
+  async function bestItem(se, ep) {
+    if (!outsideOnly(api, se, ep)) return { it, outside: false };
+    const key = se + ":" + ep;
+    if (twinCache.has(key)) return twinCache.get(key);
+    const job = (async () => {
+      const name = normT(it.name);
+      const hits = name ? ((await within(searchAll(cleanName(it.name)), 8000)) || []) : [];
+      const twins = hits.filter((h) => h && h.src !== it.src && h.src !== "s1" && srvOn(h.src) && normT(h.name) === name &&
+        (h.kind === "movie") === (it.kind === "movie") && (!it.year || !h.year || String(h.year) === String(it.year))).slice(0, 3);
+      for (const t of twins) {
+        const r = await within(resolveTitle(t), 12000);
+        if (!r || outsideOnly(r, se, ep)) continue;
+        if (isSeries && ep && !(r.episodes || []).some((x) => x.season === se && x.episode === ep && x.direct)) continue;
+        if (!isSeries && !r.plays) continue;
+        return { it: t, outside: false };
+      }
+      return { it, outside: true };
+    })();
+    twinCache.set(key, job);
+    return job;
+  }
+
   // Watch: the Cinedor player from the API, in a frame. It opens only on the websites of the API key.
   function start() {
     let se = state.se, ep = state.ep;
@@ -1065,7 +1096,8 @@ async function titlePage(src, path) {
     watchMode();
     watch.innerHTML = '<div class="embed-box"><div class="embed-bar"><b>' + esc(title) + '</b><button class="p-ic" type="button" id="embedClose" aria-label="Close">' +
       '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>' +
-      '<div class="embed"><iframe src="' + esc(playerUrl(it, isSeries ? se : 0, isSeries ? ep : 0)) + '" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin" title="' + esc(title) + '"></iframe></div>' +
+      '<p class="ext-note" id="extNote" hidden></p>' +
+      '<div class="embed"><div class="embed-wait" id="embedWait"><i></i>Finding the best server…</div><iframe allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin" title="' + esc(title) + '"></iframe></div>' +
       '<div class="srv p-tools">' +
       (isSeries && prevNext(se, ep, -1) ? '<button class="chip" type="button" id="epPrev">‹ Previous</button>' : "") +
       (isSeries && prevNext(se, ep, 1) ? '<button class="chip" type="button" id="epNext">Next episode ›</button>' : "") +
@@ -1079,6 +1111,19 @@ async function titlePage(src, path) {
     document.getElementById("embedClose").onclick = () => { watch.hidden = true; watch.innerHTML = '<div id="inlineSlot"></div>'; };
     // The buttons under the player open the player's own menus (quality, speed, subtitles, settings).
     const frame = watch.querySelector(".embed iframe");
+    const box = watch.querySelector(".embed-box");
+    bestItem(isSeries ? se : 0, isSeries ? ep : 0).catch(() => ({ it, outside: true })).then((pick) => {
+      if (!frame.isConnected) return;
+      frame.src = playerUrl(pick.it, isSeries ? se : 0, isSeries ? ep : 0);
+      const w = document.getElementById("embedWait"); if (w) w.remove();
+      // Still another site's player: its own buttons can't be changed from here, so say how to use it,
+      // and hide our speed and settings buttons (they only work with the Cinedor player).
+      if (pick.outside) {
+        box.classList.add("ext");
+        const n = document.getElementById("extNote");
+        if (n) { n.hidden = false; n.innerHTML = icon.play + "<span>মাঝের <b>Play</b> চাপো। না চললে প্লেয়ারের নিচের <b>Server 2</b> বা <b>Server 3</b> চাপো।</span>"; }
+      }
+    });
     const toPlayer = (m) => { try { frame.contentWindow.postMessage(m, "*"); } catch (e) {} };
     watch.querySelectorAll(".p-t").forEach((b) => { b.onclick = () => toPlayer({ cdp: "open", page: b.dataset.pg }); });
     frame.addEventListener("load", () => { toPlayer({ cdp: "hello" }); setTimeout(() => toPlayer({ cdp: "hello" }), 1500); });

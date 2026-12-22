@@ -1577,3 +1577,13 @@ a.card > .tk-cut { width: calc(100% - 8px) !important; min-width: 0; display: bl
 .dl-none > svg { width: 22px; height: 22px; flex: none; color: #e50914; stroke: currentColor; fill: none; stroke-width: 2.2; margin-top: 2px; }
 .dl-none b { display: block; font-size: 15px; color: var(--text); }
 .dl-none span { display: block; margin-top: 3px; font-size: 13.5px; color: var(--text2); line-height: 1.5; }
+/* Watch: waiting for the best server, and another site's player */
+.embed-wait { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 10px; color: rgba(255, 255, 255, 0.8); font-size: 14px; font-weight: 600; z-index: 1; }
+.embed-wait i { width: 20px; height: 20px; border-radius: 50%; border: 2.5px solid rgba(255, 255, 255, 0.25); border-top-color: #e50914; animation: cdspin 0.8s linear infinite; }
+@keyframes cdspin { to { transform: rotate(360deg); } }
+.ext-note { display: flex; align-items: center; gap: 10px; margin: 0 12px 10px; padding: 10px 12px; border-radius: 12px; background: rgba(229, 9, 20, 0.08); border: 1px solid rgba(229, 9, 20, 0.25); color: var(--text); font-size: 13.5px; line-height: 1.45; }
+.ext-note svg { width: 16px; height: 16px; flex: none; color: #e50914; }
+/* the other site's player needs more height than 16:9 (its server buttons sit under the video) */
+.embed-box.ext .embed { aspect-ratio: auto; height: min(78vw, 470px); background: #000; }
+.embed-box.ext .p-t { display: none !important; }
+.embed-box.ext .srv.p-tools:not(:has(.chip:not(.p-t))) { display: none; }

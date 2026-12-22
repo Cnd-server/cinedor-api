@@ -58,6 +58,8 @@ export function audioOf(f) {
   return l ? l + (dub ? " Dubbed" : "") : "";
 }
 const fileOf = (f, i) => ({ i, quality: f.quality || "HD", rawQuality: f.quality || "", size: f.size || "", src: f.src || "", format: f.format || "", mkv: !!f.mkv || /mkv/i.test(f.format || ""), lang: audioOf(f) });
+// A video our player plays itself (mp4, m3u8 ...), not another site's player page.
+const isDirect = (x) => x && !/embed|iframe/i.test(String(x.type || ""));
 export function resolveTitle(it) {
   const k = it.src + ":" + (it.path || it.id);
   if (known.has(k)) return known.get(k);
@@ -94,7 +96,10 @@ export function resolveTitle(it) {
       qualities: (r.qualities || []).filter((q) => (r.streamOptions || []).concat(r.downloadOptions || [], ...eps.map((e) => (e.streams || []).concat(e.downloads || [])))
         .some((x) => x && x.src !== "s1" && String(x.quality || "").toLowerCase() === String(q).toLowerCase())),
       languages: r.languages || [],
-      episodes: eps.map((e) => ({ season: e.season || 1, episode: e.episode, title: e.title || "", plays: e.later || (e.streams || []).length > 0, files: files1(e.downloads) })),
+      episodes: eps.map((e) => ({ season: e.season || 1, episode: e.episode, title: e.title || "", plays: e.later || (e.streams || []).length > 0, files: files1(e.downloads),
+        direct: (e.streams || []).some(isDirect), outside: (e.streams || []).length > 0 && !(e.streams || []).some(isDirect) })),
+      // Only another site's player (embed), no video of our own: the page then looks on the other servers first.
+      outside: (() => { const all = (r.streamOptions || []).concat(...eps.map((e) => e.streams || [])); return all.length > 0 && !all.some(isDirect); })(),
       plays: (r.streamOptions || []).length > 0 || playsEp,
       downloads: files > 0,
       files: files1(r.downloadOptions),
