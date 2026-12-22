@@ -77,7 +77,12 @@ export function resolveTitle(it) {
     const have = new Set(eps.map((e) => (e.season || 1) + ":" + e.episode));
     for (const sn of r.seasons || []) {
       const se = Number(sn && sn.season) || 0, n = Math.min(Number(sn && sn.episodeCount) || 0, 500);
-      for (let ep = 1; se > 0 && ep <= n; ep++) if (!have.has(se + ":" + ep)) { have.add(se + ":" + ep); eps.push({ season: se, episode: ep, title: "", streams: [], downloads: [], later: true }); }
+      const got = eps.filter((e) => (e.season || 1) === se && !e.later);
+      // Some servers give the last episode's number here, not a count (Gopal Bhar S13: episodes
+      // 1221-1351, "1351"). Only a few missing episodes are added; never hundreds that do not exist.
+      const firstGot = got.length ? Math.min(...got.map((e) => e.episode)) : 1;
+      if (!se || n <= got.length || n - got.length > Math.max(got.length, 12) || firstGot > 30) continue;
+      for (let ep = 1; ep <= n; ep++) if (!have.has(se + ":" + ep)) { have.add(se + ":" + ep); eps.push({ season: se, episode: ep, title: "", streams: [], downloads: [], later: true }); }
     }
     eps.sort((a, b) => (a.season || 1) - (b.season || 1) || a.episode - b.episode);
     const playsEp = eps.some((e) => !e.later && (e.streams || []).length);

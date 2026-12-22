@@ -1572,3 +1572,8 @@ a.card > .tk-cut { width: calc(100% - 8px) !important; min-width: 0; display: bl
 .watching .detail.tkt .dt-cut, .watching .detail.tkt .dt-stub { display: none; }
 .watching .detail.tkt .detail-in { padding-top: 0 !important; }
 .watching .detail.tkt .detail-in > div:last-child { text-align: left !important; }
+/* No download file for this title or episode */
+.dl-none { display: flex; gap: 12px; align-items: flex-start; text-align: left; padding: 14px; border-radius: 16px; background: var(--bg1); border: 1.5px dashed var(--border); }
+.dl-none > svg { width: 22px; height: 22px; flex: none; color: #e50914; stroke: currentColor; fill: none; stroke-width: 2.2; margin-top: 2px; }
+.dl-none b { display: block; font-size: 15px; color: var(--text); }
+.dl-none span { display: block; margin-top: 3px; font-size: 13.5px; color: var(--text2); line-height: 1.5; }

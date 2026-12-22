@@ -6,7 +6,7 @@ import {
   site, srvOn, rowOn, partOn, siteMode, siteShow, siteLive, sitePinned, siteTrending, siteFiles, tellNew, s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, canon, canonNow, siteEntry, infoFor, ratingFor, keepRating, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
 } from "./api.js";
 import { play, qNum, closePlayer, preparePlayer, showFail, setDubs } from "./player.js";
-import { resolveTitle, playerUrl, downloadPage, downloadFile, episodeFiles, apiImg } from "./cinedor.js";
+import { resolveTitle, playerUrl, downloadFile, episodeFiles, apiImg } from "./cinedor.js";
 import { startSite, sitePopup } from "./site.js";
 
 const view = document.getElementById("view");
@@ -863,7 +863,7 @@ async function titlePage(src, path) {
   const last = store.get(lastKey, null);
   if (last && seasons.includes(last.se)) state.se = last.se;
   // Ticket card: the stub shows IMDb, year, type and the best quality; the chips show the rest.
-  const quals = ((d && d.qualities) || []).slice(0, 4);
+  const quals = ((d && d.qualities) || []).filter((q) => !/^auto$/i.test(String(q).trim())).slice(0, 4);
   const rate = it.rating && Number(it.rating) > 0 ? Number(it.rating).toFixed(1) : "";
   const best = (quals[0] || "").replace(/^2160p.*/i, "4K").replace(/\s*HEVC/i, "") || "HD";
   const typeName = it.kind === "movie" ? "Movie" : kindLabel[it.kind] || "Title";
@@ -1018,8 +1018,9 @@ async function titlePage(src, path) {
         ? '<div class="files tickets">' + fl.map((f, n) => '<button class="file tk' + (n === 0 && fl.length > 1 ? " best" : "") + '" type="button" data-f="' + n + '"><span class="tk-a"><b>' + esc(f.quality) + "</b>" +
           (f.lang && langs.length > 1 ? ' <i class="f-lang' + (/bangla/i.test(f.lang) ? " bn" : "") + '">' + esc(f.lang) + "</i>" : "") +
           "<span>" + esc([tier(f.quality) !== f.quality ? tier(f.quality) : "", sub(f) || "MP4"].filter(Boolean).join(" · ")) + '</span></span><span class="tk-cut"></span><span class="tk-b">' + icon.down + "GET</span></button>").join("") + "</div>"
-        : '<p class="note">' + (isSeries ? "Every episode is on the download page." : "The files are on the download page.") + "</p>" +
-          '<div class="actions" style="margin-top:14px"><button class="btn primary" type="button" id="dlPage">' + icon.down + " Open the download page</button></div>";
+        // No file for this one: say so plainly (no trip to another page).
+        : '<div class="dl-none">' + icon.down + "<div><b>" + (isSeries ? "এই এপিসোডের ডাউনলোড ফাইল এখনো নাই" : "এই ভিডিওর ডাউনলোড ফাইল এখনো নাই") + "</b><span>" +
+          (pd ? "উপরের Watch Now চাপলে অনলাইনে দেখা যাবে।" + (isSeries ? " অন্য এপিসোড চাপলে সেটার ফাইল দেখাবে।" : "") : "কিছুক্ষণ পরে আবার দেখো।") + "</span></div></div>";
       box.querySelectorAll("[data-f]").forEach((b) => {
         // Same tab, no new window: the file comes back as a download, so this page stays where it is.
         const f0 = fl[Number(b.dataset.f)];
@@ -1034,8 +1035,6 @@ async function titlePage(src, path) {
           finally { setTimeout(() => { b.disabled = false; }, 4000); }
         };
       });
-      const pageBtn = document.getElementById("dlPage");
-      if (pageBtn) pageBtn.onclick = (e) => { e.preventDefault(); openWith(e.currentTarget, () => downloadPage(it)); };
     };
     drawFiles();
   }
