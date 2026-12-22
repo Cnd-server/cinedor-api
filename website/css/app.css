@@ -1587,3 +1587,43 @@ a.card > .tk-cut { width: calc(100% - 8px) !important; min-width: 0; display: bl
 .embed-box.ext .embed { aspect-ratio: auto; height: min(78vw, 470px); background: #000; }
 .embed-box.ext .p-t { display: none !important; }
 .embed-box.ext .srv.p-tools:not(:has(.chip:not(.p-t))) { display: none; }
+
+/* ---------- Every screen: laptop, PC and TV ---------- */
+/* Laptop and up: the ticket lies on its side (poster left, details right), and the boxes under it
+   keep the same width, so the title page is one neat column instead of a tall narrow card. */
+@media (min-width: 921px) {
+  .detail.tkt { max-width: 980px; }
+  .detail.tkt .detail-in { display: grid !important; grid-template-columns: 300px minmax(0, 1fr); align-items: start; padding: 16px !important; }
+  .detail.tkt .detail-in:has(> .poster.gone), .detail.tkt .detail-in:has(> div.poster) { grid-template-columns: minmax(0, 1fr); }
+  .detail.tkt .detail-in > .poster { width: 300px !important; height: auto; aspect-ratio: 2 / 3; margin: 0 !important; object-position: center top; border-radius: 18px; }
+  .detail.tkt .detail-in > div:last-child { text-align: left !important; padding: 10px 12px 6px 30px; }
+  .detail.tkt h1 { font-size: 34px; margin-top: 4px; }
+  .detail.tkt .dt-sub { font-size: 14.5px; }
+  .detail.tkt .meta { justify-content: flex-start; }
+  .detail.tkt .story { font-size: 15px; }
+  /* the cut line: only the right notch (the poster is on the left) */
+  .detail.tkt .dt-cut { margin: 18px -28px 6px -12px; background: radial-gradient(circle at 100% 50%, var(--bg1) 13px, transparent 14px) right / 50% 100% no-repeat; }
+  .detail.tkt .dt-cut::after { left: 12px; }
+  .detail.tkt .dt-stub { text-align: left; margin: 4px 0 18px; }
+  .detail.tkt .dt-stub b { font-size: 19px; }
+  .detail.tkt .actions > .btn:not(.red) { height: 46px; font-size: 13.5px; }
+  main:has(> .detail.tkt) > section:not(.row) { max-width: 980px; margin-left: auto; margin-right: auto; }
+  /* while the video plays the card goes back to one column */
+  .watching .detail.tkt .detail-in { grid-template-columns: minmax(0, 1fr); }
+  .watching .detail.tkt .detail-in > div:last-child { padding: 0; }
+  .watching .detail.tkt { max-width: 980px; }
+}
+/* Home grid: full rows only (12 new titles = 2 rows of 6 on a computer, 3 rows of 4 on a tablet). */
+@media (min-width: 701px) and (max-width: 1100px) { .grid.big { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (min-width: 1101px) { .grid.big { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+/* Big screens and TVs: everything a little bigger, so it reads well from the sofa
+   (the page is drawn at about 1700 px wide and scaled up to fill the screen). */
+@media (min-width: 1800px) { html { zoom: 1.12; } }
+@media (min-width: 2200px) { html { zoom: 1.3; } }
+@media (min-width: 2500px) { html { zoom: 1.5; } }
+@media (min-width: 3200px) { html { zoom: 2; } }
+@media (min-width: 1800px) { main, .top-in, .foot-in, .foot-card, .foot-note, .foot-bottom, .page-back { max-width: 1680px; } }
+/* TV remote / keyboard: a clear ring on whatever is selected */
+a:focus-visible, button:focus-visible, input:focus-visible, .card:focus-visible { outline: 3px solid #e50914; outline-offset: 3px; border-radius: 12px; }
+/* Tablet turned sideways: the menu fits next to the logo */
+@media (min-width: 901px) and (max-width: 1250px) { .brand { letter-spacing: 0.12em; } .links a { padding: 8px 8px; } }
