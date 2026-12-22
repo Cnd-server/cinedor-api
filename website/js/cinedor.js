@@ -24,6 +24,25 @@ async function call(path, init = {}, ms = 25000) {
   }
 }
 
+// Every other site's data comes through the Cinedor API too: the website never calls a server itself.
+export const viaApi = (u) => API + "/w/get?u=" + enc(u);
+export function apiFetch(u, init = {}) {
+  const headers = { ...(init.headers || {}) };
+  if (KEY) headers["X-Api-Key"] = KEY;
+  return fetch(viaApi(u), { ...init, headers });
+}
+// Posters and photos, through the Cinedor API.
+export const apiImg = (u) => (u && /^https?:\/\//i.test(u) ? API + "/w/img?u=" + enc(u) : u || "");
+// MovieBox only for the rating, cast, genre and story (no posters, titles or videos from it).
+export async function mbSearch(q) {
+  const r = await call("/w/mb/search?q=" + enc(q), {}, 15000);
+  return r && r.ok ? r.items || [] : null;
+}
+export async function mbDetail(path) {
+  const r = await call("/w/mb/detail?path=" + enc(path), {}, 15000);
+  return r && r.ok ? r : null;
+}
+
 // Everything about a title: its episodes, the qualities it has and if it plays or downloads.
 // The answer never holds a real video address (the API seals them for website keys).
 const known = new Map();

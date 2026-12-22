@@ -19,7 +19,7 @@ const TV_FALLBACK = [
   ["https://iptv-org.github.io/iptv/countries/bd.m3u", "Bangladesh"],
   ["https://iptv-org.github.io/iptv/countries/in.m3u", "International"],
 ];
-const VERSION = "3.5.10";
+const VERSION = "3.6.0";
 const HOSTS_OF = {
   s1: ["aoneroom", "moviebox", "hakunaymatata"],
   s2: ["cinedor-server2"],
@@ -139,6 +139,10 @@ async function serve(request, url, route, ctx) {
   if ((route === "/stream" || route === "/u/stream") && (request.method === "GET" || request.method === "HEAD")) {
     return out(await handleStreamProxy(request, url, cors0));
   }
+  // Posters and pictures for the website: <img> cannot send a key, so only pictures come through here.
+  if (route === "/w/img" && (request.method === "GET" || request.method === "HEAD")) {
+    return out(await webImg(request, url, ctx), { id: "img" });
+  }
   if (SET.api_off === "1") return out(json({ ok: false, error: "The API is paused" }, 503, cors0));
 
   // The Download button on the /d page is a plain browser click, so it cannot send X-Api-Key.
@@ -183,6 +187,17 @@ async function serve(request, url, route, ctx) {
       if (!rateOk(ip + "|view", 20)) return out(json({ ok: false, error: "Too many requests" }, 429, cors), who);
       return out(json(await siteView(request, ip), 200, { ...cors, "Cache-Control": "no-store" }), who);
     }
+    // The website reads every server through this API: it never calls the servers itself.
+    if (route === "/w/get" && (request.method === "GET" || request.method === "POST")) {
+      if (!(who.origins && who.origins.length)) return out(json({ ok: false, error: "Website keys only" }, 403, cors), who);
+      return out(await webGet(request, url, cors, ctx), who);
+    }
+    // MovieBox only gives the website its rating, cast, genre and story (no posters, titles or videos).
+    if ((route === "/w/mb/search" || route === "/w/mb/detail") && request.method === "GET") {
+      if (!(who.origins && who.origins.length)) return out(json({ ok: false, error: "Website keys only" }, 403, cors), who);
+      const body = await edgeJson("mb" + route + "?" + sortedQuery(url), 6 * 3600, () => (route === "/w/mb/search" ? webMbSearch(url.searchParams) : webMbDetail(url.searchParams)), ctx);
+      return out(json(body, 200, { ...cors, "Cache-Control": "public, max-age=3600" }), who);
+    }
     if (request.method !== "GET") return out(json({ ok: false, error: "Only GET" }, 405, cors));
 
     if (route === "/token") return out(json(await makeToken(ip), 200, { ...cors, "Cache-Control": "no-store" }), who);
@@ -193,6 +208,7 @@ async function serve(request, url, route, ctx) {
     }
     // Website keys never get real file addresses: the old app routes that return them are closed for them.
     const isWebKey = !!(who.origins && who.origins.length);
+    if (isWebKey && ["/u/resolve", "/u/episode", "/list", "/search", "/home"].includes(route)) url.searchParams.set("nos1", "1");
     if (isWebKey && (route.startsWith("/raw/") || route === "/detail" || route === "/play")) {
       return out(json({ ok: false, error: "Websites use /u/resolve and /u/episode" }, 403, cors), who);
     }
@@ -2042,13 +2058,20 @@ function twinNames(item, nameHint, src, id) {
   return { queries, same };
 }
 
-async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint = "movie") {
+async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint = "movie", noS1 = false) {
   const downloadOptions = [], s4PageDownloads = [], streamOptions = [], audioList = [];
   const episodeMap = new Map(), seasonMap = new Map();
   let item = { src, id, path: id, title: nameHint || id, name: cleanName(nameHint || id), year: yearHint, poster: "", kind: kindHint, lang: "", dub: false };
   let synopsis = "";
 
-  if (src === "s1") {
+  if (src === "s1" && noS1) {
+    // Websites: MovieBox gives only the name and story here; the videos come from the other servers.
+    const m = await within(webMbDetail(new URLSearchParams({ path: id })), 12000);
+    if (m && m.ok && m.item) {
+      item = { ...item, title: m.item.title || item.title, name: m.item.name || item.name, year: m.item.year || item.year, kind: m.item.kind || item.kind, rating: m.item.rating || "" };
+      synopsis = m.synopsis || "";
+    }
+  } else if (src === "s1") {
     const d = await within(s1Detail(id, seasonOf(nameHint) || 0), 14000);
     if (d) {
       item = d.item;
@@ -2189,7 +2212,7 @@ async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint 
     const nm = twinNames(item, nameHint, src, id);
     const look = (fn) => Promise.all(nm.queries.map((q) => within(fn(q), 6000, []))).then((r) => r.flat());
     const [s1Hits, s3Hits, s2Hits, s5Hits, s6Hits, s7Hits] = await Promise.all([
-      src !== "s1" ? look(s1Search) : Promise.resolve([]),
+      src !== "s1" && !noS1 ? look(s1Search) : Promise.resolve([]),
       src !== "s3" && item.kind === "movie" ? look(s3Search) : Promise.resolve([]),
       src !== "s2" ? look(s2Search) : Promise.resolve([]),
       src !== "s5" ? look(s5Search) : Promise.resolve([]),
@@ -2307,7 +2330,7 @@ async function resolveUniversal(src, id, nameHint = "", yearHint = "", kindHint 
   };
 }
 
-async function resolveUniversalEpisodeWorker(src, id, se, ep, nameHint = "") {
+async function resolveUniversalEpisodeWorker(src, id, se, ep, nameHint = "", noS1 = false) {
   const seNum = Math.max(1, Number(se) || 1), epNum = Math.max(1, Number(ep) || 1);
   if (src === "s7") {
     const d = await within(s7Detail(id), 14000);
@@ -2320,12 +2343,12 @@ async function resolveUniversalEpisodeWorker(src, id, se, ep, nameHint = "") {
   const baseName = nameHint || cleanName(id.replace(/-[A-Za-z0-9]{8,}$/, "").replace(/[-_]+/g, " ").trim());
   const epMap = new Map();
   const [s1Hits, s2Hits] = await Promise.all([
-    src !== "s1" && baseName ? within(s1Search(noSeason(baseName)), 7000, []) : Promise.resolve([]),
+    src !== "s1" && !noS1 && baseName ? within(s1Search(noSeason(baseName)), 7000, []) : Promise.resolve([]),
     // Server 2 has one post per season: for another season than this post's, its own post is looked up.
     baseName && (src !== "s2" || (seasonOf(nameHint) || 1) !== seNum) ? within(s2Search(noSeason(baseName)), 7000, []) : Promise.resolve([]),
   ]);
   const wantKey = keyOf(noSeason(baseName));
-  const s1Id = src === "s1" ? id : ((s1Hits.find((h) => keyOf(noSeason(h.name)) === wantKey) || {}).path || "");
+  const s1Id = noS1 ? "" : src === "s1" ? id : ((s1Hits.find((h) => keyOf(noSeason(h.name)) === wantKey) || {}).path || "");
   const s2Same = s2Hits.filter((h) => keyOf(noSeason(h.name)) === wantKey);
   const s2SeMatch = s2Same.find((h) => (seasonOf(h.title) || 1) === seNum) || s2Same[0];
   const s2Id = src === "s2" && (seasonOf(nameHint) || 1) === seNum ? id : ((s2Same.find((h) => (seasonOf(h.title) || 1) === seNum) || {}).path || (src === "s2" ? id : (s2SeMatch && s2SeMatch.path) || ""));
@@ -2348,6 +2371,16 @@ async function resolveUniversalEpisodeWorker(src, id, se, ep, nameHint = "") {
       if (d) await resolveS2Worker(s2Id, d, epMap, new Map(), [], [], seNum, epNum);
     })() : Promise.resolve(),
   ]);
+  // Nothing found that way (Cinedor 4, 5, 6 series): the episode as the title's own server lists it.
+  const gotEp = epMap.get(seNum + ":" + epNum);
+  if ((!gotEp || !((gotEp.streams || []).length || (gotEp.downloads || []).length)) && src !== "s1" && src !== "s2") {
+    const full = await within(resolveUniversal(src, id, nameHint, "", "series", noS1), 20000).catch(() => null);
+    const e = full && (full.episodes || []).find((x) => Number(x.season || 1) === seNum && Number(x.episode) === epNum);
+    if (e && ((e.streams || []).length || (e.downloads || []).length)) {
+      const streams = e.streams || [], downloads = e.downloads || [];
+      return { ok: true, episode: { ...e, season: seNum, episode: epNum, title: e.title || `Season ${seNum} Episode ${epNum}`, streams, downloads, bestStream: streams[0] || null, bestDownload: downloads[0] || null } };
+    }
+  }
   return { ok: true, episode: epMap.get(seNum + ":" + epNum) || { season: seNum, episode: epNum, title: `Season ${seNum} Episode ${epNum}`, bestDownload: null, bestStream: null, streams: [], downloads: [] } };
 }
 
@@ -2387,7 +2420,7 @@ const ROUTES = {
   async "/home"(q) {
     const f = q.get("src") || "";
     const [s1, a, s5, s6, b, c, s7] = await Promise.all([
-      !f || f === "s1" ? within(s1Home(), 9000, []) : Promise.resolve([]),
+      (!f || f === "s1") && q.get("nos1") !== "1" ? within(s1Home(), 9000, []) : Promise.resolve([]),
       !f || f === "s2" ? s2Home() : Promise.resolve([]),
       !f || f === "s5" ? s5List("/movies/", 1) : Promise.resolve({ items: [] }),
       !f || f === "s6" ? s6List("/api/movies", 1) : Promise.resolve({ items: [] }),
@@ -2402,7 +2435,7 @@ const ROUTES = {
     const cat = String(q.get("cat") || "new");
     const page = num(q.get("page"), 1, 5000);
     const [s1, a, s5, s6, b, s7] = await Promise.all([
-      !f || f === "s1" ? within(s1List(cat, page), 9000, { items: [] }) : Promise.resolve({ items: [] }),
+      (!f || f === "s1") && q.get("nos1") !== "1" ? within(s1List(cat, page), 9000, { items: [] }) : Promise.resolve({ items: [] }),
       !f || f === "s2" ? s2List(page) : Promise.resolve({ items: [] }),
       !f || f === "s5" ? s5List("/movies/", page) : Promise.resolve({ items: [] }),
       !f || f === "s6" ? s6List("/api/movies", page) : Promise.resolve({ items: [] }),
@@ -2416,7 +2449,7 @@ const ROUTES = {
     const text = String(q.get("q") || "").trim().slice(0, 80);
     if (text.length < 2) return { ok: true, q: text, items: [] };
     const [s1Hits, a, s5Hits, s6Hits, b, d, s7Hits] = await Promise.all([
-      !f || f === "s1" ? within(s1Search(text), 9000, []) : Promise.resolve([]),
+      (!f || f === "s1") && q.get("nos1") !== "1" ? within(s1Search(text), 9000, []) : Promise.resolve([]),
       !f || f === "s2" ? s2Search(text) : Promise.resolve([]),
       !f || f === "s5" ? s5Search(text) : Promise.resolve([]),
       !f || f === "s6" ? s6Search(text) : Promise.resolve([]),
@@ -2511,10 +2544,10 @@ const ROUTES = {
     return { ok: true, id, season: ep ? se : 0, ep, streams: await within(s2Qualities(id, se, ep), 15000, []) };
   },
   async "/u/resolve"(q) {
-    return resolveUniversal(String(q.get("src") || ""), String(q.get("id") || ""), String(q.get("name") || ""), String(q.get("year") || ""), String(q.get("kind") || "movie"));
+    return resolveUniversal(String(q.get("src") || ""), String(q.get("id") || ""), String(q.get("name") || ""), String(q.get("year") || ""), String(q.get("kind") || "movie"), q.get("nos1") === "1");
   },
   async "/u/episode"(q) {
-    return resolveUniversalEpisodeWorker(String(q.get("src") || ""), String(q.get("id") || ""), q.get("se"), q.get("ep"), String(q.get("name") || ""));
+    return resolveUniversalEpisodeWorker(String(q.get("src") || ""), String(q.get("id") || ""), q.get("se"), q.get("ep"), String(q.get("name") || ""), q.get("nos1") === "1");
   },
   async "/u/servers"() {
     if (!DB) return { ok: true, servers: [] };
@@ -4074,8 +4107,124 @@ async function handleStreamProxy(request, url, cors) {
 // so it works while "Key required" is on and no API key ever reaches the browser.
 // One cache key for a title, whether the website asked (/u/resolve) or the player page did (/watch):
 // only what picks the title counts, so the player opens at once after the title page found it.
+// ====================================================================================
+// Website gateway: the website reads every server through these routes, never by itself.
+// ====================================================================================
+const W_STATS_HOST = "fragrant-dust-19c9.khanbhai19u.workers.dev";
+const W_POST_HOSTS = ["graphql.anilist.co", W_STATS_HOST];
+// The app's settings (Firestore) can move Cinedor 2, 3 and 4 to new addresses: those are allowed too.
+const W_CFG_URL = "https://firestore.googleapis.com/v1/projects/cinedor-60aac/databases/(default)/documents/config/app?key=AIzaSyCddEpMsakf5vHeLlHuJLMPUCC50uTYOpY";
+let wCfgHosts = [], wCfgAt = 0;
+async function webCfgHosts() {
+  if (Date.now() - wCfgAt < 600000) return wCfgHosts;
+  wCfgAt = Date.now();
+  try {
+    const r = await within(fetch(W_CFG_URL), 6000);
+    const f = (r && r.ok && (await r.json()).fields) || {};
+    const val = (k) => String((f[k] && f[k].stringValue) || "");
+    const urls = [val("server2Url"), val("server3Url"), ...val("server4Url").split(/[\s,;]+/)];
+    wCfgHosts = urls.map((u) => { try { const x = new URL(u.trim()); return x.protocol === "https:" ? x.hostname : ""; } catch { return ""; } }).filter(Boolean);
+  } catch {}
+  return wCfgHosts;
+}
+async function webHosts() {
+  const h = (u) => { try { return new URL(u).hostname; } catch { return ""; } };
+  return new Set([h(E.S2_URL), h(E.S4_URL), ...BD_HOSTS.map(h), ...(await webCfgHosts()), "rtally.site", "vixsrc.to", "v3.sg.media-imdb.com",
+    "iptv-org.github.io", "firestore.googleapis.com", "graphql.anilist.co", W_STATS_HOST].filter(Boolean));
+}
+const W_MAX = 6 * 1024 * 1024;
+async function webGet(request, url, cors, ctx) {
+  let u;
+  try { u = new URL(String(url.searchParams.get("u") || "")); } catch { return json({ ok: false, error: "Bad address" }, 400, cors); }
+  if (u.protocol !== "https:" || !(await webHosts()).has(u.hostname) || !isSafePublicUrl(u.href)) return json({ ok: false, error: "This address is not allowed" }, 403, cors);
+  if (u.hostname === "firestore.googleapis.com" && !u.pathname.startsWith("/v1/projects/cinedor-60aac/")) return json({ ok: false, error: "This address is not allowed" }, 403, cors);
+  const isPost = request.method === "POST";
+  if (isPost && !W_POST_HOSTS.includes(u.hostname)) return json({ ok: false, error: "Only GET for this address" }, 405, cors);
+  const cacheable = !isPost && u.hostname !== W_STATS_HOST;
+  const ck = new Request("https://cache.cinedor-api/w" + (SET.ver || "0") + "?u=" + enc(u.href), { method: "GET" });
+  const safe = { ...cors, "Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff" };
+  if (cacheable) {
+    const hit = await caches.default.match(ck).catch(() => null);
+    if (hit) return new Response(hit.body, { status: hit.status, headers: { ...safe, "Content-Type": hit.headers.get("Content-Type") || "application/octet-stream", "Cache-Control": "public, max-age=120" } });
+  }
+  const init = { method: isPost ? "POST" : "GET", headers: { "User-Agent": BROWSER_UA, Accept: request.headers.get("Accept") || "*/*" }, redirect: "follow" };
+  if (isPost) {
+    init.headers["Content-Type"] = request.headers.get("Content-Type") || "application/json";
+    init.body = await request.text();
+    if (init.body.length > 64000) return json({ ok: false, error: "Too big" }, 413, cors);
+  }
+  let up = null;
+  try { up = await within(fetch(u.href, init), 25000); } catch { up = null; }
+  if (!up) return json({ ok: false, error: "The server did not answer" }, 504, cors);
+  if (Number(up.headers.get("Content-Length") || 0) > W_MAX) { if (up.body && up.body.cancel) up.body.cancel().catch(() => {}); return json({ ok: false, error: "Too big" }, 413, cors); }
+  const body = await up.arrayBuffer();
+  if (body.byteLength > W_MAX) return json({ ok: false, error: "Too big" }, 413, cors);
+  const ct = up.headers.get("Content-Type") || "application/octet-stream";
+  if (cacheable && up.ok) ctx.waitUntil(caches.default.put(ck, new Response(body, { status: up.status, headers: { "Content-Type": ct, "Cache-Control": "public, max-age=600" } })).catch(() => {}));
+  return new Response(body, { status: up.status, headers: { ...safe, "Content-Type": ct, "Cache-Control": cacheable && up.ok ? "public, max-age=120" : "no-store" } });
+}
+// Pictures only (posters, cast photos): anything that is not a picture is refused.
+async function webImg(request, url, ctx) {
+  const bad = (m, st = 400) => new Response(m, { status: st, headers: { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300" } });
+  let u;
+  try { u = new URL(String(url.searchParams.get("u") || "")); } catch { return bad("Bad address"); }
+  if (!/^https?:$/.test(u.protocol) || !isSafePublicUrl(u.href.replace(/^http:/, "https:"))) return bad("Not allowed", 403);
+  const ck = new Request("https://cache.cinedor-api/img?u=" + enc(u.href), { method: "GET" });
+  const head = { "Access-Control-Allow-Origin": "*", "Cross-Origin-Resource-Policy": "cross-origin", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox", "Cache-Control": "public, max-age=604800, immutable" };
+  const hit = await caches.default.match(ck).catch(() => null);
+  if (hit) return new Response(request.method === "HEAD" ? null : hit.body, { status: 200, headers: { ...head, "Content-Type": hit.headers.get("Content-Type") || "image/jpeg" } });
+  let up = null;
+  try { up = await within(fetch(u.href, { headers: { "User-Agent": BROWSER_UA, Accept: "image/avif,image/webp,image/*,*/*;q=0.8" }, redirect: "follow" }), 15000); } catch { up = null; }
+  if (!up || !up.ok) return bad("No picture", 404);
+  const ct = String(up.headers.get("Content-Type") || "").toLowerCase();
+  if (!ct.startsWith("image/") || Number(up.headers.get("Content-Length") || 0) > 10 * 1024 * 1024) { if (up.body && up.body.cancel) up.body.cancel().catch(() => {}); return bad("Not a picture", 415); }
+  const buf = await up.arrayBuffer();
+  if (buf.byteLength > 10 * 1024 * 1024) return bad("Too big", 413);
+  ctx.waitUntil(caches.default.put(ck, new Response(buf, { headers: { "Content-Type": ct, "Cache-Control": "public, max-age=604800" } })).catch(() => {}));
+  return new Response(request.method === "HEAD" ? null : buf, { status: 200, headers: { ...head, "Content-Type": ct } });
+}
+// A JSON answer kept at the edge for a while (failed answers are not kept).
+async function edgeJson(key, ttl, fn, ctx) {
+  const ck = new Request("https://cache.cinedor-api/e" + (SET.ver || "0") + "/" + enc(key), { method: "GET" });
+  const hit = await caches.default.match(ck).catch(() => null);
+  if (hit) { try { return await hit.json(); } catch {} }
+  const body = await fn();
+  if (body && body.ok) ctx.waitUntil(caches.default.put(ck, new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=" + ttl } })).catch(() => {}));
+  return body;
+}
+// MovieBox for the website: only names, years, ratings, genres, story and cast (no posters or videos).
+async function webMbSearch(q) {
+  const text = String(q.get("q") || "").trim().slice(0, 80);
+  if (text.length < 2) return { ok: true, items: [] };
+  const d = await mbFetch("/wefeed-h5api-bff/subject/search", { method: "POST", body: { keyword: text, page: 1, perPage: 24, subjectType: 0 } });
+  if (!d) return { ok: false, error: "MovieBox did not answer" };
+  const items = ((d && d.items) || []).filter((x) => x && (x.subjectType === 1 || x.subjectType === 2)).map((x) => {
+    const it = fromMbSubject(x);
+    return it && { name: it.name, title: it.title, year: it.year, kind: it.kind, rating: it.rating, path: it.path, genre: String(x.genre || "") };
+  }).filter(Boolean);
+  return { ok: true, items };
+}
+async function webMbDetail(q) {
+  const dp = String(q.get("path") || "").trim().replace(/^https?:\/\/[^/]+/, "").replace(/^\/+/, "").replace(/^detail\//i, "").replace(/\/+$/, "");
+  if (!dp) return { ok: false, error: "path is needed" };
+  const d = await mbFetch("/wefeed-h5api-bff/detail?detailPath=" + enc(dp), { refererPath: "/detail/" + dp, ms: 10000 });
+  const x = d && d.subject;
+  const it = x ? fromMbSubject(x) : null;
+  if (!it) return { ok: false, error: d ? "Not found" : "MovieBox did not answer" };
+  return {
+    ok: true,
+    item: { name: it.name, title: it.title, year: it.year, kind: it.kind, rating: it.rating, genre: String(x.genre || ""), path: it.path },
+    synopsis: String(x.description || "").slice(0, 1200),
+    country: String(x.countryName || ""),
+    genre: String(x.genre || ""),
+    cast: ((d && d.stars) || []).filter((s) => s && s.name).slice(0, 14).map((s) => ({ name: String(s.name), role: String(s.character || ""), photo: String(s.avatarUrl || "").replace(/^http:/, "https:") })),
+    dubs: (x.dubs || []).map((v) => v && v.lanName).filter(Boolean),
+    subs: String(x.subtitles || "").split(",").map((v) => v.trim()).filter(Boolean),
+  };
+}
+
 function resolveCacheKey(route, sp) {
-  const keys = route === "/u/episode" ? ["src", "id", "name", "se", "ep"] : ["src", "id", "name", "year", "kind", "se", "ep"];
+  const keys = route === "/u/episode" ? ["src", "id", "name", "se", "ep", "nos1"] : ["src", "id", "name", "year", "kind", "se", "ep", "nos1"];
   const q = keys.filter((k) => sp.get(k)).map((k) => k + "=" + enc(sp.get(k))).join("&");
   return new Request("https://cache.cinedor-api/v" + (SET.ver || "0") + route + "?" + q, { method: "GET" });
 }
@@ -4106,6 +4255,7 @@ async function preloadWatchData(url, ctx, request) {
     await loadSettings();
     const se = Number(p.get("se") || 0), ep = Number(p.get("ep") || 0);
     const isEp = se > 0 && ep > 0;
+    if (p.get("ui") === "site") p.set("nos1", "1");
     let body = await cachedResolve(isEp ? "/u/episode" : "/u/resolve", p, ctx);
     if (!body || !body.ok) return { ok: false, error: (body && body.error) || "Could not find this video." };
     body = await siteFilterStreams(body, src, id, se, ep).catch(() => body);

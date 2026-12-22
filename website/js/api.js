@@ -6,7 +6,7 @@ const DEFAULT_S2 = "https://cinedor-server2.khanbhai19u.workers.dev";
 const DEFAULT_S4 = "https://serverofficial3.cinedor.workers.dev";
 // A test page may point the site at other workers before it loads.
 const OVERRIDE = (typeof window !== "undefined" && window.CINEDOR_OVERRIDES) || {};
-import { apiList, apiSearch, API, postSeen, postView } from "./cinedor.js";
+import { apiList, apiSearch, API, postSeen, postView, apiFetch, mbSearch, mbDetail } from "./cinedor.js";
 
 export const enc = encodeURIComponent;
 
@@ -19,7 +19,8 @@ async function getJson(url, ms = 15000) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), ms);
   try {
-    const r = await fetch(url, { signal: ctl.signal });
+    // The Cinedor API's own routes are read as they are; every other site is read through the API.
+    const r = String(url).startsWith(API) ? await fetch(url, { signal: ctl.signal }) : await apiFetch(url, { signal: ctl.signal });
     if (!r.ok) return null;
     return await r.json();
   } catch (e) {
@@ -343,7 +344,7 @@ export function countView(it, kind = "play") {
   const day = (kind === "page" ? "cd_vp:" : "cd_v:") + k;
   try { if (Date.now() - Number(localStorage.getItem(day) || 0) < 6 * 3600000) return; localStorage.setItem(day, String(Date.now())); } catch (e) {}
   postView(k, kind);
-  if (base && kind === "play") fetch(base + "/web/view", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ k, name: it.name || "" }), keepalive: true }).catch(() => {});
+  if (base && kind === "play") apiFetch(base + "/web/view", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ k, name: it.name || "" }), keepalive: true }).catch(() => {});
 }
 /** Tells the worker which titles are on the first page of new uploads, so each gets an "added" date. */
 export function reportSeen(items) {
@@ -351,7 +352,7 @@ export function reportSeen(items) {
   if (!base || !items.length) return;
   try { if (Date.now() - Number(sessionStorage.getItem("cd_seen_at") || 0) < 30 * 60000) return; sessionStorage.setItem("cd_seen_at", String(Date.now())); } catch (e) {}
   const keys = [...new Set(items.map(viewKey).filter(Boolean))].slice(0, 60);
-  fetch(base + "/web/seen", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keys }) }).catch(() => {});
+  apiFetch(base + "/web/seen", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keys }) }).catch(() => {});
 }
 /** The Admin's pin for this title (same "pinned" list the app uses), with its caption. */
 export function pinOf(it) {
@@ -534,103 +535,22 @@ export async function s4Detail(path) {
   return cached("s4d" + path, 20, () => getJson(cfg.s4 + "/detail?path=" + enc(path), 25000));
 }
 
-// ---------- Cinedor 1 (MovieBox) ----------
-// Its catalog is open to web pages. Its videos only come with MovieBox's own page as the referrer,
-// which a web page cannot send, so its titles play through the same title on Cinedor 2 / 4 here.
-const MB_HOSTS = ["https://h5-api.aoneroom.com", "https://moviebox01.com"];
-let mbHost = MB_HOSTS[0];
-let mbBearer = "";
-async function mbFetch(path, body) {
-  for (const h of [mbHost].concat(MB_HOSTS.filter((x) => x !== mbHost))) {
-    const ctl = new AbortController();
-    const t = setTimeout(() => ctl.abort(), 12000);
-    try {
-      const headers = { Accept: "application/json" };
-      if (body) headers["Content-Type"] = "application/json";
-      if (mbBearer) headers.Authorization = "Bearer " + mbBearer;
-      const r = await fetch(h + path, { method: body ? "POST" : "GET", headers, body: body ? JSON.stringify(body) : undefined, signal: ctl.signal });
-      const xu = r.headers.get("x-user");
-      if (xu) { try { const tok = JSON.parse(xu).token; if (tok) mbBearer = tok; } catch (e) {} }
-      if (!r.ok) continue;
-      const j = await r.json();
-      if (j && j.code === 0) { mbHost = h; return j.data || {}; }
-    } catch (e) {
-    } finally {
-      clearTimeout(t);
-    }
-  }
-  return null;
+// ---------- Cinedor 1 (MovieBox): rating, cast, genre and story only ----------
+// No posters, titles or videos from MovieBox on this website. Its information is read through
+// the Cinedor API (/w/mb/...), never from MovieBox itself.
+export async function s1Home() { return []; }
+export async function s1Genre() { return { items: [], more: false }; }
+export async function s1Total() { return 0; }
+// The same title on MovieBox, for its information: { name, title, year, kind, rating, path, genre }.
+async function mbHits(q) {
+  return cached("mbq" + q, 30, async () => (await mbSearch(q)) || null).catch(() => null);
 }
-async function mbSession() { if (!mbBearer) await mbFetch("/wefeed-h5api-bff/subject/everyone-search"); }
-
-function fromMB(x) {
-  const t = x.title || "";
-  const genre = x.genre || "";
-  const lang = langOf(t) || "";
-  return {
-    src: "s1", id: String(x.subjectId || ""), path: x.detailPath || "", title: t, name: cleanName(t) || t,
-    year: String(x.releaseDate || "").slice(0, 4), poster: (x.cover && x.cover.url) || "",
-    kind: /anime/i.test(genre) ? "anime" : x.subjectType === 2 ? "series" : "movie",
-    lang, dub: /\[(hindi|bengali|bangla|tamil|telugu)\]/i.test(t), rating: x.imdbRatingValue || "", genre,
-  };
-}
-const mbSafe = (it) => !ADULT_WORDS.test(it.title + " " + it.genre + " " + it.path);
-export async function s1Home() {
-  if (!cfg.s1On) return [];
-  return cached("s1home", 30, async () => {
-    const d = await mbFetch("/wefeed-h5api-bff/home?host=moviebox.ph");
-    if (!d) return null;
-    return (d.operatingList || [])
-      .filter((op) => op.type === "SUBJECTS_MOVIE" && (op.subjects || []).length && !ADULT_WORDS.test(op.title || ""))
-      .map((op) => ({ title: String(op.title || "").replace(/[^\p{L}\p{N}\s:&'-]/gu, "").trim(), items: op.subjects.map(fromMB).filter((i) => i.path && mbSafe(i)) }))
-      .filter((r) => r.items.length)
-      // MovieBox sometimes sends the same row twice ("Trending Now" and "Trending now").
-      .filter((r, i, a) => a.findIndex((x) => x.title.toLowerCase() === r.title.toLowerCase()) === i);
-  }).then((rows) => (rows || []).map((r) => ({ ...r, items: clean(r.items) })));
-}
-// MovieBox lists by genre: series (channel 2) or movies (channel 1), one page of 24.
-// Not tied to the admin's Cinedor 1 switch (that switch is for the app).
-export async function s1Genre(channelId, genre, sort, page) {
-  const r = await cached("s1g" + channelId + genre + sort + page, 30, async () => {
-    await mbSession();
-    const d = await mbFetch("/wefeed-h5api-bff/subject/filter", { channelId, page, perPage: 24, sort, genre });
-    return d ? { items: (d.items || []).filter((x) => x.subjectType === 1 || x.subjectType === 2).map(fromMB).filter((i) => i.path && mbSafe(i)), more: !!(d.pager && d.pager.hasMore) } : null;
-  });
-  return r ? { items: clean(r.items), more: r.more } : { items: [], more: false };
-}
-// How many movies and series Cinedor 1 (MovieBox) lists in all (kept a day).
-export async function s1Total() {
-  const old = store.get("cd_s1total", null);
-  if (old && Date.now() - old.at < 864e5) return old.n;
-  await mbSession();
-  const [m, t] = await Promise.all([1, 2].map((ch) => mbFetch("/wefeed-h5api-bff/subject/filter", { channelId: ch, page: 1, perPage: 1, sort: "Latest" })));
-  const n = (Number(m && m.pager && m.pager.totalCount) || 0) + (Number(t && t.pager && t.pager.totalCount) || 0);
-  if (n) store.set("cd_s1total", { at: Date.now(), n });
-  return n;
-}
-export async function s1Search(q) {
-  if (!cfg.s1On) return [];
-  return cached("s1q" + q, 10, async () => {
-    await mbSession();
-    const d = await mbFetch("/wefeed-h5api-bff/subject/search", { keyword: q, page: 1, perPage: 24, subjectType: 0 });
-    return ((d && d.items) || []).filter((x) => x.subjectType === 1 || x.subjectType === 2).map(fromMB).filter((i) => i.path && mbSafe(i));
-  }).then((l) => {
-    // MovieBox also returns loosely related films; keep only names that contain the words searched.
-    const words = q.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 1);
-    return clean(l || []).filter((i) => { const n = (i.name || "").toLowerCase(); return words.every((w) => n.includes(w)); });
-  });
-}
+export async function s1Search(q) { return (await mbHits(q)) || []; }
 export async function s1Detail(path) {
-  return cached("s1d" + path, 30, async () => {
-    const d = await mbFetch("/wefeed-h5api-bff/detail?detailPath=" + enc(path));
-    if (!d || !d.subject) return null;
-    const it = fromMB(d.subject);
-    if (!mbSafe(it)) return null;
-    const cast = (d.stars || []).filter((x) => x && x.name).slice(0, 14).map((x) => ({ name: x.name, role: x.character || "", photo: (x.avatarUrl || "").replace(/^http:/, "https:") }));
-    const dubs = (d.subject.dubs || []).map((x) => x && x.lanName).filter(Boolean);
-    const subs = String(d.subject.subtitles || "").split(",").map((x) => x.trim()).filter(Boolean);
-    return { item: it, synopsis: d.subject.description || "", country: d.subject.countryName || "", genre: d.subject.genre || "", cast, dubs, subs,
-      seasons: ((d.resource && d.resource.seasons) || []).filter((x) => x.se > 0).length };
+  return cached("mbd" + path, 30, async () => {
+    const d = await mbDetail(path);
+    if (!d || !d.item) return null;
+    return { item: d.item, synopsis: d.synopsis || "", country: d.country || "", genre: d.genre || "", cast: d.cast || [], dubs: d.dubs || [], subs: d.subs || [] };
   });
 }
 
@@ -638,16 +558,16 @@ export async function s1Detail(path) {
 // Series names there carry the seasons ("Panchayat S1-S5"), so the season is not compared for series.
 export async function infoFor(it) {
   if (!it || !it.name) return null;
-  if (it.src === "s1") return s1Detail(it.path);
   const k = "cd_inf:" + keyOf(it.name) + "|" + (it.year || "");
   const old = store.get(k, null);
   if (old && Date.now() - old.at < 3 * 864e5) return old.path ? s1Detail(old.path) : null;
   const series = it.kind !== "movie";
   // "Panchayat S05" is searched as "Panchayat".
   const base = series ? String(it.name).replace(/\s*\b(S\d{1,2}|Season\s*\d+)\b.*$/i, "").trim() || it.name : it.name;
-  const hits = await s1Search(base);
+  const hits = await mbHits(base);
+  if (!hits) return null;
   const name = keyOf(base);
-  const hit = hits.find((h) => keyOf(h.name.replace(/\s*\b(S\d+(-S?\d+)?|Season\s*\d+)\b.*$/i, "")) === name && (series || !h.year || !it.year || h.year === it.year) && (h.kind === "movie") === !series);
+  const hit = hits.find((h) => keyOf(String(h.name).replace(/\s*\b(S\d+(-S?\d+)?|Season\s*\d+)\b.*$/i, "")) === name && (series || !h.year || !it.year || h.year === it.year) && (h.kind === "movie") === !series);
   store.set(k, { at: Date.now(), path: hit ? hit.path : "" });
   return hit ? s1Detail(hit.path) : null;
 }
@@ -662,16 +582,14 @@ export async function ratingFor(it) {
   const base = String(it.name).replace(/\s*\b(S\d{1,2}|Season\s*\d+)\b.*$/i, "").replace(/\s*\(\d{4}\)\s*$/, "").replace(/\s*[:\-–]\s*$/, "").trim() || it.name;
   const want = keyOf(base);
   const y = Number(it.year) || 0;
-  // Only the rating is read here, so MovieBox's search is used even when its videos are turned off.
-  const res = await rateSearch(base);
+  const res = await mbHits(base);
   const hits = res || [];
   const strip = (n) => keyOf(String(n).replace(/\s*\b(S\d+(-S?\d+)?|Season\s*\d+)\b.*$/i, "").replace(/\s*\[[^\]]*\]/g, "").replace(/\s*\(\d{4}\)\s*$/, ""));
   const same = (h) => strip(h.name) === want || strip(h.title || "") === want;
   const yearOk = (h) => !y || !Number(h.year) || Math.abs(Number(h.year) - y) <= 1 || series;
   const kindOk = (h) => (h.kind === "movie") === !series || h.kind === "anime" || it.kind === "anime";
   const hit = hits.find((h) => same(h) && yearOk(h) && kindOk(h) && Number(h.rating) > 0) || hits.find((h) => same(h) && yearOk(h) && Number(h.rating) > 0);
-  let r = hit ? Number(hit.rating).toFixed(1) : "";
-  if (!r && res && cfg.s1On) { const d = await infoFor(it).catch(() => null); r = d && d.item && Number(d.item.rating) > 0 ? Number(d.item.rating).toFixed(1) : ""; }
+  const r = hit ? Number(hit.rating).toFixed(1) : "";
   store.set(k, { at: Date.now(), r, fail: !res });
   return r;
 }
@@ -679,17 +597,6 @@ export async function ratingFor(it) {
 export function keepRating(it, r) {
   if (!it || !it.name || !(Number(r) > 0)) return;
   store.set("cd_rt2:" + keyOf(it.name) + "|" + (it.year || ""), { at: Date.now(), r: Number(r).toFixed(1) });
-}
-// MovieBox search for ratings: null when MovieBox did not answer (tried again in 10 minutes).
-async function rateSearch(q) {
-  const hit = mem.get("s1q" + q);
-  if (hit && Array.isArray(hit.value) && hit.value.length) return hit.value;
-  try {
-    await mbSession();
-    const d = await mbFetch("/wefeed-h5api-bff/subject/search", { keyword: q, page: 1, perPage: 24, subjectType: 0 });
-    if (!d) return null;
-    return (d.items || []).filter((x) => x.subjectType === 1 || x.subjectType === 2).map(fromMB);
-  } catch (e) { return null; }
 }
 
 // ---------- Cinedor 3 (bdhdmusic23): download-only ----------
@@ -761,7 +668,7 @@ export async function s3Detail(id) {
 
 // ---------- Embed server (rtally): the site's own web players, shown in an iframe ----------
 // Used for titles no other server can play on the website. 18+ posts are never used.
-const RT = OVERRIDE.rt || "/rt";
+const RT = OVERRIDE.rt || "https://rtally.site";
 const RT_PLAYERS = [
   ["Server 1", "vidaraUrl", "vidaraMultiUrl", (id) => "https://vidara.to/e/" + id],
   ["Server 2", "streamoriginUrl", "streamoriginMultiUrl", (id) => "https://embedorigin.cc/e/" + id],
@@ -779,7 +686,7 @@ const rtAdult = (title, o) => /^18\+/.test(title) || ADULT_WORDS.test(title) ||
 async function rtPost(slug) {
   return cached("rtp" + slug, 30, async () => {
     try {
-      const r = await fetch(RT + "/post/" + encodeURIComponent(slug));
+      const r = await apiFetch(RT + "/post/" + encodeURIComponent(slug));
       if (!r.ok) return null;
       const h = await r.text();
       let data = "";
@@ -880,7 +787,7 @@ export function rtItem(o) {
 export async function rtList(path, page = 1) {
   const r = await cached("rtl" + path + page, 20, async () => {
     try {
-      const res = await fetch(RT + path + (page > 1 ? "?page=" + page : ""));
+      const res = await apiFetch(RT + path + (page > 1 ? "?page=" + page : ""));
       if (!res.ok) return null;
       const h = await res.text();
       let data = "";
@@ -1007,8 +914,8 @@ export async function findOnS4(it) {
 }
 
 export async function searchAll(q) {
-  const [a, b, c, d, e] = await Promise.all([s2Search(q), s4Search(q), s1Search(q), s3Search(q), s7Search(q)]);
-  const all = merge(a, b, d, c, e);
+  const [a, b, d, e] = await Promise.all([s2Search(q), s4Search(q), s3Search(q), s7Search(q)]);
+  const all = merge(a, b, d, e);
   const words = keyOf(q).split(" ").filter(Boolean);
   const score = (it) => {
     const k = keyOf(it.name);
@@ -1047,7 +954,7 @@ export async function channels() {
     const extra = cfg.raw.tvPlaylistUrl ? [[cfg.raw.tvPlaylistUrl, "More Channels"]] : [];
     const logos = await fetch("tv/logos.json").then((r) => r.json()).catch(() => ({}));
     const texts = await Promise.all(files.concat(extra).map(async ([u, g]) => {
-      try { const r = await fetch(u); return r.ok ? parseM3u(await r.text(), g) : []; } catch (e) { return []; }
+      try { const r = /^https?:/i.test(u) ? await apiFetch(u) : await fetch(u); return r.ok ? parseM3u(await r.text(), g) : []; } catch (e) { return []; }
     }));
     const admin = (cfg.raw.tvChannels || []).filter((c) => c && c.url && !c.hidden).map((c) => ({
       name: c.name || "Channel", url: c.url, logo: c.logo || "", group: c.group || "Bangladesh", referer: c.referer || "",
@@ -1084,7 +991,7 @@ async function alVerdicts(items) {
     try {
       const ctl = new AbortController();
       const t = setTimeout(() => ctl.abort(), 8000);
-      const r = await fetch(AL_URL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ query: q }), signal: ctl.signal });
+      const r = await apiFetch(AL_URL, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ query: q }), signal: ctl.signal });
       clearTimeout(t);
       const j = await r.json();
       if (!j || !j.data) { failed = true; continue; }
@@ -1130,8 +1037,8 @@ async function noAnimation(items) {
 // ---------- vixsrc (embed player, last try) ----------
 // vixsrc lists only its TMDB/IMDb numbers. A title's IMDb number comes from IMDb's search; both
 // are read through Netlify (/vx/, /imdb/) because neither lets another site read them directly.
-const VX = OVERRIDE.vx || "/vx";
-const IMDB = OVERRIDE.imdb || "/imdb";
+const VX = OVERRIDE.vx || "https://vixsrc.to/api";
+const IMDB = OVERRIDE.imdb || "https://v3.sg.media-imdb.com/suggestion";
 const vxLists = {};
 function vxList(type) {
   if (!vxLists[type]) {

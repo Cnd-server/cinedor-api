@@ -1,6 +1,7 @@
 // Website Admin settings that work on every page: the site's name, Facebook / Telegram buttons in
 // the footer, Live TV and 18+ switched off, and the ad links that open on a first tap.
 import { site, store, partOn } from "./api.js";
+import { apiImg } from "./cinedor.js";
 
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const okUrl = (u) => /^https?:\/\/[^\s"'<>]+$/i.test(String(u || ""));
@@ -132,7 +133,7 @@ export function sitePopup(isHome) {
     el.id = "myPop";
     el.className = "my-pop";
     el.innerHTML = '<div class="mp-card" role="dialog" aria-modal="true">' + '<button class="mp-x" type="button" aria-label="Close">×</button>' +
-      (okUrl(c.image) ? '<img src="' + esc(c.image) + '" alt="" referrerpolicy="no-referrer" onerror="this.remove()">' : "") +
+      (okUrl(c.image) ? '<img src="' + esc(apiImg(c.image)) + '" alt="" referrerpolicy="no-referrer" onerror="this.remove()">' : "") +
       '<div class="mp-body">' + (c.title ? "<h2>" + esc(c.title) + "</h2>" : "") + (c.text ? "<p>" + esc(c.text) + "</p>" : "") +
       (okUrl(c.link) ? '<a class="btn red" href="' + esc(c.link) + '" target="_blank" rel="noopener">' + esc(c.button || "Open") + "</a>" : "") + "</div></div>";
     document.body.appendChild(el);

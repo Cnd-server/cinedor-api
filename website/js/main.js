@@ -6,7 +6,7 @@ import {
   site, srvOn, rowOn, partOn, siteMode, siteShow, siteLive, sitePinned, siteTrending, siteFiles, tellNew, s7List, webOpt, webStats, countView, reportSeen, pinOf, qualityTag, viewKey, canon, canonNow, siteEntry, infoFor, ratingFor, keepRating, rtFor, rtLinks, rtList, rtTitle, s1Genre, keyOf, onlyAnime, adultList, s1Total,
 } from "./api.js";
 import { play, qNum, closePlayer, preparePlayer, showFail, setDubs } from "./player.js";
-import { resolveTitle, playerUrl, downloadPage, downloadFile, episodeFiles } from "./cinedor.js";
+import { resolveTitle, playerUrl, downloadPage, downloadFile, episodeFiles, apiImg } from "./cinedor.js";
 import { startSite, sitePopup } from "./site.js";
 
 const view = document.getElementById("view");
@@ -71,23 +71,20 @@ function audioTag(it, d) {
   return langs.slice(0, 3).join(" / ");
 }
 const kindLabel = { series: "Series", anime: "Anime", movie: "" };
-// Small, fast copies of posters: MovieBox's own image server resizes; other hosts go through
-// wsrv.nl (a free image resizer). If the small copy fails, the original is used.
+// Posters and photos: through the Cinedor API, like everything else on the site.
 function thumb(u, w) {
-  const url = String(u || "");
+  let url = String(u || "");
   if (!/^https?:\/\//.test(url)) return url;
-  if (/aoneroom\.com\/image\//.test(url) && !url.includes("?")) return url + "?x-oss-process=image/resize,w_" + w + "/format,webp";
-  // The embed server's images resize themselves (and wsrv.nl refuses .xyz hosts).
-  if (/img\.rtally\.xyz\//.test(url)) return url.replace(/([?&])w=\d+/, "$1w=" + w).replace(/([?&])auto=format/, "$1auto=format&fm=webp");
-  if (/wsrv\.nl|googleusercontent\.com\/img\/|\.svg(\?|$)/i.test(url)) return url;
-  return "https://wsrv.nl/?url=" + encodeURIComponent(url.replace(/^https?:\/\//, "")) + "&w=" + w + "&output=webp&q=78";
+  // The embed server's images come in the asked size.
+  if (/img\.rtally\.xyz\//.test(url)) url = url.replace(/([?&])w=\d+/, "$1w=" + w).replace(/([?&])auto=format/, "$1auto=format&fm=webp");
+  return apiImg(url);
 }
 // onerror: try the original once, then give up (the placeholder name shows).
-const IMG_FALLBACK = "if(this.dataset.o&&this.src!==this.dataset.o){this.src=this.dataset.o;this.dataset.o=''}else{this.remove()}";
+const IMG_FALLBACK = "this.remove()";
 let eagerLeft = 0;
 const posterImg = (src, w, cls = "") => {
   const eager = eagerLeft > 0 && eagerLeft--;
-  return '<img' + (cls ? ' class="' + cls + '"' : "") + ' src="' + esc(thumb(src, w)) + '" data-o="' + esc(src) + '" alt=""' +
+  return '<img' + (cls ? ' class="' + cls + '"' : "") + ' src="' + esc(thumb(src, w)) + '" alt=""' +
     (eager ? ' fetchpriority="high"' : ' loading="lazy"') + ' decoding="async" referrerpolicy="no-referrer" onload="this.classList.add(\'ld\')" onerror="' + IMG_FALLBACK + '">';
 };
 
@@ -303,8 +300,6 @@ async function home() {
   plan.push({ id: "new", title: "Latest Updates", grid: true, items: Promise.all([pinP, fresh]).then(([p, l]) => merge(p, l).slice(0, 12)), partial, more: "#/c/new" });
   if (sectionOn("banglaLatest") && rowOn("bangla")) plan.push({ id: "bangla", title: "New Bangla & Dubbed", items: Promise.all([s2h, s2List(1), s2List(2), s4List("/language/bengali", 1)]).then(([h, a, b, c]) => merge(h.filter(isBangla), a.items.filter(isBangla), b.items.filter(isBangla), c.items)), more: "#/bangla" });
   // Cinedor 1 (MovieBox) sections, then Cinedor 3 (download-only) when the Admin turned it on.
-  const mbRows = s1Home();
-  if (rowOn("mb") && srvOn("s1")) for (let i = 0; i < 4; i++) plan.push({ id: "mb" + i, title: "", items: mbRows.then((rows) => (rows[i] ? rows[i].items : [])), titleFrom: mbRows.then((rows) => (rows[i] ? rows[i].title : "")) });
   if (cfg.s3On && rowOn("bd")) plan.push({ id: "bd", title: "Download Only", items: s3List(1) });
   if (rowOn("s7") && srvOn("s7")) plan.push({ id: "s7", title: "New Releases", items: s7List("new", 1).then((r) => r.items.filter((x) => !x.adult).slice(0, 24)) });
   for (const k of ["dubbed", "series", "anime", "korean", "hindi", "south", "hollywood"]) {
@@ -315,7 +310,6 @@ async function home() {
   if (siteMode() !== "all") {
     // Website Admin: Home shows only the titles added there. The lists above still load, so new
     // titles keep coming in to Website Admin → Posters.
-    mbRows.then((rs) => rs.forEach((r) => tellNew(r.items || []))).catch(() => {});
     const pins = sitePinned(), live = siteLive();
     plan.length = 0;
     if (pins.length) plan.push({ id: "pins", title: "Pinned", items: Promise.resolve(pins) });
@@ -361,9 +355,8 @@ async function home() {
   }
   // Titles on the site: the biggest server's own count (the others share most of their titles with it),
   // so the number is never more than what is really there.
-  Promise.all([s2List(1).then((r) => r.total || 0).catch(() => 0), s1Total().catch(() => 0)]).then(([a, b]) => {
+  s2List(1).then((r) => r.total || 0).catch(() => 0).then((n) => {
     const el = document.getElementById("newCount");
-    const n = Math.max(a, b);
     const pg = document.getElementById("exPages");
     if (pg && n > 0) pg.textContent = Math.max(2, Math.ceil(n / 24)).toLocaleString("en-US");
     if (el && n > 100) { el.textContent = (n >= 1e5 ? Math.floor(n / 1000) * 1000 : Math.floor(n / 100) * 100).toLocaleString("en-US") + "+ titles"; el.hidden = false; }
@@ -454,7 +447,7 @@ function hero(list) {
   remember(list);
   el.innerHTML = list.map((it, i) =>
     '<div class="slide' + (i ? "" : " on") + '"><div class="bg" style="background-image:url(\'' + esc(thumb(it.poster, 240)) + '\')"></div><div class="shade"></div>' +
-    '<img class="poster" src="' + esc(thumb(it.poster, 720)) + '" data-o="' + esc(it.poster) + '" alt=""' + (i ? ' loading="lazy"' : ' fetchpriority="high"') + ' referrerpolicy="no-referrer" onerror="' + IMG_FALLBACK + '">' +
+    '<img class="poster" src="' + esc(thumb(it.poster, 720)) + '" alt=""' + (i ? ' loading="lazy"' : ' fetchpriority="high"') + ' referrerpolicy="no-referrer" onerror="' + IMG_FALLBACK + '">' +
     '<div class="copy"><span class="tag">' + icon.star + " " + (i === 0 ? "Today’s Pick" : "New") + "</span>" +
     "<h2>" + esc(it.name) + "</h2><p>" + esc([it.year, it.dub ? (langBn(it.lang) + " Dubbed").trim() : langBn(it.lang), kindLabel[it.kind]].filter(Boolean).join(" · ")) + "</p>" +
     '<div class="actions"><a class="btn red" href="' + titleHref(it) + '">' + icon.play + ' Watch Now</a>' +
@@ -494,9 +487,7 @@ const nameKey = (it) => keyOf(cleanName(String(it.name || it.title || "").replac
 let animeSet = null;
 function animeKeys() {
   if (animeSet) return animeSet;
-  const lists = [1, 2, 3, 4].map((n) => s4List("/anime", n).then((r) => onlyAnime(r.items)).catch(() => []))
-    .concat([1, 2].map((n) => s1Genre(2, "Anime", "Hottest", n).then((r) => r.items).catch(() => [])))
-    .concat([s1Genre(1, "Anime", "Latest", 1).then((r) => r.items).catch(() => [])]);
+  const lists = [1, 2, 3, 4].map((n) => s4List("/anime", n).then((r) => onlyAnime(r.items)).catch(() => []));
   animeSet = Promise.race([Promise.all(lists), new Promise((ok) => setTimeout(() => ok([]), 8000))])
     .then((ls) => new Set([].concat(...ls).map(nameKey)));
   return animeSet;
@@ -565,10 +556,9 @@ async function catPageN0(key, n, onPart) {
     const s2 = Promise.all(Array.from({ length: k }, (_, i) => catPage("anime", (n - 1) * k + i + 1, true).catch(() => ({ items: [] }))))
       .then((rs) => rs.flatMap((x) => x.items));
     // (The embed server's "animation" list is left out: it mixes anime with cartoons and Pixar films.)
-    const [a, f, m] = await Promise.all([s1Genre(2, "Anime", "Hottest", n), s1Genre(1, "Anime", "Latest", n),
-      s4List(c.s4, n).then(async (r) => ({ ...r, items: await onlyAnime(r.items) }))]);
-    const first = merge(a.items, m.items, f.items);
-    let total = Math.max(store.get("cd_animepages", 1), n + (a.more || f.more || m.more ? 1 : 0));
+    const m = await s4List(c.s4, n).then(async (r) => ({ ...r, items: await onlyAnime(r.items) }));
+    const first = merge(m.items);
+    let total = Math.max(store.get("cd_animepages", 1), n + (m.more ? 1 : 0));
     if (total > store.get("cd_animepages", 1)) store.set("cd_animepages", total);
     if (onPart && first.length) onPart(first.map((it) => ({ ...it, kind: "anime" })), total, false);
     const items = merge(first, await onlyAnime(await s2)).map((it) => ({ ...it, kind: "anime" }));
@@ -703,8 +693,8 @@ function search(q) {
   };
   const results = document.getElementById("results");
   // Posters shown before anything is typed: the newest uploads and what is popular now.
-  const starters = Promise.all([s2Home().catch(() => []), s1Home().then((rows) => [].concat(...rows.slice(0, 2).map((r) => r.items))).catch(() => [])])
-    .then(([a, b]) => remember(merge(a, b).filter((x) => x.poster && !x.adult)).slice(0, 60));
+  const starters = s2Home().catch(() => [])
+    .then((a) => remember(merge(a).filter((x) => x.poster && !x.adult)).slice(0, 60));
   const run = async (text) => {
     if (text.length < 2) {
       const recent = store.get("cd_recent", []);
@@ -875,7 +865,7 @@ async function titlePage(src, path) {
     ...((d && d.qualities) || []).slice(0, 3)].filter(Boolean);
   view.innerHTML =
     '<article class="detail"><div class="bg" style="background-image:url(\'' + esc(thumb(poster, 240)) + '\')"></div><div class="detail-in">' +
-    (poster ? '<img class="poster" src="' + esc(thumb(poster, 520)) + '" data-o="' + esc(poster) + '" alt="" fetchpriority="high" referrerpolicy="no-referrer" onerror="if(this.dataset.o&&this.src!==this.dataset.o){this.src=this.dataset.o;this.dataset.o=\'\'}else{this.classList.add(\'gone\')}">' : '<div class="poster"></div>') +
+    (poster ? '<img class="poster" src="' + esc(thumb(poster, 520)) + '" alt="" fetchpriority="high" referrerpolicy="no-referrer" onerror="if(this.dataset.o&&this.src!==this.dataset.o){this.src=this.dataset.o;this.dataset.o=\'\'}else{this.classList.add(\'gone\')}">' : '<div class="poster"></div>') +
     "<div><span class=\"tag\">" + esc(it.kind === "movie" ? "Movie" : kindLabel[it.kind] || "Title") + "</span><h1>" + esc(it.name) + "</h1>" +
     '<div class="meta">' + metas.map((m) => '<span class="tag">' + esc(m) + "</span>").join("") + "</div>" +
     (story ? '<p class="story">' + esc(story) + "</p>" : "") +
@@ -1314,7 +1304,7 @@ async function tvPage(group) {
     .concat(groups.map((x) => '<a class="pill' + (x === g ? " on" : "") + '" href="#/tv?g=' + enc(x) + '">' + esc(x) + "</a>")).join("");
   const grid = document.getElementById("tvGrid");
   grid.innerHTML = shown.map((c, i) => '<button class="channel" type="button" data-i="' + i + '"><span class="logo">' +
-    (c.logo ? '<img src="' + esc(c.logo) + '" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">' : "") +
+    (c.logo ? '<img src="' + esc(thumb(c.logo, 120)) + '" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">' : "") +
     (c.logo ? "" : esc(c.name.slice(0, 2).toUpperCase())) + "</span>" + esc(c.name) + '<span class="live-dot">LIVE</span></button>').join("") ||
     '<div class="empty"><b>No channels found</b></div>';
   grid.querySelectorAll("[data-i]").forEach((b) => (b.onclick = () => {
